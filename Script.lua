@@ -1,4 +1,4 @@
---// Services-v0.0.1
+--// Services
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -24,6 +24,56 @@ local hasMouseRel = (typeof(mousemoverel) == "function")
 if not (Drawing and Drawing.new) then
 	warn("[Lunyx] Drawing library not available in this executor; nothing was created")
 	return
+end
+
+local VERSION = "0.0.1"
+
+--// Lifetime
+-- Everything that needs undoing registers here the moment it exists, so Unload (and the next
+-- execution) can tear down even a run that failed halfway through start-up.
+local Cleanups = {}
+
+local function OnUnload(fn)
+	Cleanups[#Cleanups + 1] = fn
+end
+
+local function Unload()
+	local pending = Cleanups
+	Cleanups = {}
+	for i = #pending, 1, -1 do
+		local ok, err = pcall(pending[i])
+		if not ok then
+			warn("[Lunyx] cleanup step failed: " .. tostring(err))
+		end
+	end
+	if _G.LunyxCombatESP_Cleanup == Unload then
+		_G.LunyxCombatESP_Cleanup = nil
+	end
+end
+_G.LunyxCombatESP_Cleanup = Unload
+
+--// Aim part catalog
+-- Standard Roblox R15 and R6 part names (a property of the default rigs, not of any one game).
+-- The order is also the Priority-mode order. Each entry lists candidate part names and the first
+-- one found on a character is used, so one entry covers both rig types. A custom rig that uses
+-- other names simply doesn't resolve, and the aimbot then falls back to HumanoidRootPart.
+local AimPartCatalog = {
+	{ key = "Head", label = "Head", names = { "Head" } },
+	{ key = "Torso", label = "Torso", names = { "UpperTorso", "Torso" } },
+	{ key = "Pelvis", label = "Pelvis (R15)", names = { "LowerTorso" } },
+	{ key = "Root", label = "Root", names = { "HumanoidRootPart" } },
+	{ key = "LeftArm", label = "Left Arm", names = { "LeftUpperArm", "Left Arm" } },
+	{ key = "RightArm", label = "Right Arm", names = { "RightUpperArm", "Right Arm" } },
+	{ key = "LeftLeg", label = "Left Leg", names = { "LeftUpperLeg", "Left Leg" } },
+	{ key = "RightLeg", label = "Right Leg", names = { "RightUpperLeg", "Right Leg" } },
+}
+
+local function DefaultAimParts()
+	local parts = {}
+	for _, def in ipairs(AimPartCatalog) do
+		parts[def.key] = (def.key == "Head" or def.key == "Torso")
+	end
+	return parts
 end
 
 --// Configuration
@@ -66,7 +116,9 @@ local Config = {
 	Aimbot = {
 		Enabled = true,
 		HoldKey = Enum.UserInputType.MouseButton2,
-		AimPart = "Head", -- "Head" or "HumanoidRootPart"
+		PartMode = "Closest", -- "Closest": enabled part nearest the crosshair wins; "Priority": first enabled part (catalog order) that is in FOV and visible
+		Parts = DefaultAimParts(), -- [partKey] = enabled; keys come from AimPartCatalog
+		PartSwitchPx = 12, -- UNCALIBRATED: Closest mode keeps the current part unless another is this many pixels nearer the crosshair
 		SteerMode = hasMouseRel and "MouseRel" or "CFrame",
 		MaxRange = 1200,
 		FOV = 180,
@@ -79,21 +131,31 @@ local Config = {
 		ShowFOV = true,
 		MouseScale = 1.0, -- UNCALIBRATED: pixels sent per pixel of screen error; depends on in-game sensitivity
 	},
+
+	Ignore = {
+		Aimbot = true, -- ignored players are never targeted
+		ESP = true, -- ignored players get no ESP drawn
+		List = {}, -- [UserId] = username; saved by UserId so it survives renames and server hops
+	},
 }
 
---// Game Adapter: Apocalypse Rising 2
+local function AnyAimPartEnabled()
+	for _, def in ipairs(AimPartCatalog) do
+		if Config.Aimbot.Parts[def.key] then
+			return true
+		end
+	end
+	return false
+end
+
+--// Game Adapter (applies in every place; there is deliberately no PlaceId gate)
 -- Every game-specific value lives here. nil = UNKNOWN, and the code falls back to
--- standard Humanoid behaviour. Nothing below has been confirmed against the live game.
+-- standard Humanoid behaviour. Nothing below has been confirmed against any live game.
 local Adapter = {
-	PlaceId = 863266079, -- [from your link] place id in the game URL; the game may use other places too
 	HealthAttribute = nil, -- UNKNOWN: character attribute holding health, if the game doesn't use Humanoid.Health
 	MaxHealthAttribute = nil, -- UNKNOWN: matching max-health attribute; if nil, the highest seen value is used
 	CustomReadHealth = nil, -- UNKNOWN: function(character, player) -> hp, maxHp
 }
-
-if game.PlaceId ~= Adapter.PlaceId then
-	warn(("[Lunyx] PlaceId %d differs from the configured %d; check Adapter values"):format(game.PlaceId, Adapter.PlaceId))
-end
 
 -- Returns health, maxHealth, or nil when health can't be read (counts as invalid target).
 local function ReadHealth(entry)
@@ -140,7 +202,7 @@ _G.LunyxDumpCharacter = function(playerName)
 		return
 	end
 	local p = Players:FindFirstChild(playerName)
-	local char = p and p.Character
+	local char = p and p:IsA("Player") and p.Character
 	if not char then
 		warn("[Lunyx] no character found for " .. tostring(playerName))
 		return
@@ -170,6 +232,10 @@ _G.LunyxDumpCharacter = function(playerName)
 		end
 	end
 end
+
+OnUnload(function()
+	_G.LunyxDumpCharacter = nil
+end)
 
 --// Shared Raycast Filter
 local RayParams = RaycastParams.new()
@@ -215,6 +281,113 @@ end
 local StickyEntry = nil
 local WindowFocused = true
 
+--// Ignore List (pure helpers; no game access)
+local IGNORE_MAX = 200
+local IGNORE_NAME_MAX = 40
+
+local function IsValidUserId(id)
+	return typeof(id) == "number" and id == id and math.abs(id) < 2 ^ 53 and id % 1 == 0
+end
+
+-- Saved value -> { [userId] = name }. Returns nil when the value isn't a list at all,
+-- so an old config without an ignore list leaves the current list alone.
+local function ParseIgnoreList(raw)
+	if typeof(raw) ~= "table" then
+		return nil
+	end
+	local out, count = {}, 0
+	for _, item in ipairs(raw) do
+		if count >= IGNORE_MAX then
+			break
+		end
+		if typeof(item) == "table" and IsValidUserId(item.id) and out[item.id] == nil then
+			out[item.id] = typeof(item.name) == "string" and string.sub(item.name, 1, IGNORE_NAME_MAX) or tostring(item.id)
+			count += 1
+		end
+	end
+	return out
+end
+
+-- { [userId] = name } -> array sorted by id (JSON can't encode sparse numeric keys).
+local function EncodeIgnoreList(list)
+	local out = {}
+	for id, name in pairs(list) do
+		out[#out + 1] = { id = id, name = name }
+	end
+	table.sort(out, function(a, b)
+		return a.id < b.id
+	end)
+	return out
+end
+
+-- Nearest first; no known distance (offline, character not loaded) sorts last, then name, then id.
+local function IgnoreOrderLess(a, b)
+	local ad, bd = a.dist or math.huge, b.dist or math.huge
+	if ad ~= bd then
+		return ad < bd
+	end
+	local la, lb = string.lower(a.name), string.lower(b.name)
+	if la ~= lb then
+		return la < lb
+	end
+	return a.id < b.id
+end
+
+local function IsIgnored(player)
+	return Config.Ignore.List[player.UserId] ~= nil
+end
+
+--// Aim part selection (pure helpers; no game access)
+-- Orders the FOV-passing candidates, best first. Each candidate is { Key, Px } where Px is the
+-- squared pixel distance to the crosshair. The array is reordered in place and only the first
+-- `count` slots are used. Closest: ascending Px, then the previously used part is kept in front
+-- unless another part is more than marginPx nearer. Priority: arrival (catalog) order is kept.
+local function OrderAimCandidates(cands, count, mode, prevKey, marginPx)
+	if count < 2 or mode == "Priority" then
+		return
+	end
+	for i = 2, count do
+		local item = cands[i]
+		local j = i - 1
+		while j >= 1 and cands[j].Px > item.Px do
+			cands[j + 1] = cands[j]
+			j -= 1
+		end
+		cands[j + 1] = item
+	end
+	if prevKey and marginPx > 0 and cands[1].Key ~= prevKey then
+		for j = 2, count do
+			local c = cands[j]
+			if c.Key == prevKey then
+				if math.sqrt(c.Px) - math.sqrt(cands[1].Px) <= marginPx then
+					for k = j, 2, -1 do
+						cands[k] = cands[k - 1]
+					end
+					cands[1] = c
+				end
+				break
+			end
+		end
+	end
+end
+
+local LEGACY_AIMPART_KEYS = { Head = "Head", HumanoidRootPart = "Root" }
+
+-- Old configs stored one "Aimbot.AimPart" string. Returns the part key that replaces it, or nil
+-- when the file already uses the per-part keys or the legacy value is missing or unknown.
+local function LegacyAimPartKey(data)
+	local legacy = data["Aimbot.AimPart"]
+	if typeof(legacy) ~= "string" then
+		return nil
+	end
+	for _, def in ipairs(AimPartCatalog) do
+		if data["Aimbot.Parts." .. def.key] ~= nil then
+			return nil
+		end
+	end
+	return LEGACY_AIMPART_KEYS[legacy]
+end
+
 --// Player & Rig Cache
 local PlayerCache = {}
 local ESPCache = {}
@@ -257,8 +430,11 @@ local function BindCharacter(player, entry, character)
 	entry.Humanoid = character and character:FindFirstChildOfClass("Humanoid") or nil
 	entry.RootPart = character and character:FindFirstChild("HumanoidRootPart") or nil
 	entry.Head = character and character:FindFirstChild("Head") or nil
-	entry.LastAimVisResult = true
-	entry.LastAimVisTime = 0
+	entry.AimVis = {}
+	entry.PartMap = {}
+	entry.LastPartResolve = -math.huge
+	entry.AimPartKey = nil
+	entry.ValidFrame = -1
 	entry.LastEspVisResult = true
 	entry.LastEspVisTime = 0
 	entry.LastHpRatio = -1
@@ -303,6 +479,9 @@ FOVCircle.Filled = false
 FOVCircle.Color = Color3.fromRGB(115, 175, 255)
 FOVCircle.Transparency = 0.65
 FOVCircle.Visible = false
+OnUnload(function()
+	FOVCircle:Remove()
+end)
 
 local function NewDrawing(class, props)
 	local obj = Drawing.new(class)
@@ -326,8 +505,12 @@ local function CreatePlayerTracking(player)
 		TopOffsetY = 2.35,
 		BottomOffsetY = -2.7,
 		LastRigTime = 0,
-		LastAimVisResult = true,
-		LastAimVisTime = 0,
+		AimVis = {}, -- [partKey] = { Result, Time }
+		PartMap = {}, -- [partKey] = BasePart or false
+		LastPartResolve = -math.huge,
+		AimPartKey = nil,
+		ValidFrame = -1,
+		ValidResult = false,
 		LastEspVisResult = true,
 		LastEspVisTime = 0,
 		LastHpRatio = -1,
@@ -467,19 +650,23 @@ local rng = Random.new()
 local lastVpX, lastVpY, lastFov = -1, -1, -1
 local MouseRemX, MouseRemY = 0, 0
 
-local function IsAimVisible(entry, originPos, targetPos, now)
+local function IsAimVisible(entry, key, originPos, targetPos, now)
 	if not Config.Aimbot.VisibilityCheck then
 		return true
 	end
 
-	if (now - entry.LastAimVisTime) < Config.Aimbot.VisInterval then
-		return entry.LastAimVisResult
+	local cache = entry.AimVis[key]
+	if not cache then
+		cache = { Result = true, Time = -math.huge }
+		entry.AimVis[key] = cache
 	end
-	entry.LastAimVisTime = now
+	if (now - cache.Time) < Config.Aimbot.VisInterval then
+		return cache.Result
+	end
+	cache.Time = now
 
-	local visible = HasLineOfSight(originPos, targetPos, entry.Character)
-	entry.LastAimVisResult = visible
-	return visible
+	cache.Result = HasLineOfSight(originPos, targetPos, entry.Character)
+	return cache.Result
 end
 
 local function IsEspVisible(entry, originPos, targetPos, now)
@@ -497,14 +684,17 @@ local function IsEspVisible(entry, originPos, targetPos, now)
 	return visible
 end
 
-local function IsEntryValid(entry, player)
+local FrameId = 0 -- bumped once per render step so the aimbot and ESP share one validity check per player per frame
+
+local function ComputeEntryValid(entry, player)
 	if not entry.Character or not entry.Character.Parent then
 		return false
 	end
-	local hp = ReadHealth(entry)
+	local hp, maxHp = ReadHealth(entry)
 	if not hp or hp <= 0 then
 		return false
 	end
+	entry.Hp, entry.MaxHp = hp, maxHp
 	if not entry.RootPart or not entry.RootPart.Parent then
 		return false
 	end
@@ -514,59 +704,134 @@ local function IsEntryValid(entry, player)
 	return true
 end
 
-local function GetAimPart(entry)
-	if Config.Aimbot.AimPart == "Head" and entry.Head and entry.Head.Parent then
-		return entry.Head
+local function IsEntryValid(entry, player)
+	if entry.ValidFrame == FrameId then
+		return entry.ValidResult
 	end
-	return entry.RootPart
+	local valid = ComputeEntryValid(entry, player)
+	entry.ValidFrame, entry.ValidResult = FrameId, valid
+	return valid
 end
 
-local function EvaluateAimEntry(entry, camPos, camForward, centerX, centerY, maxFovSq, maxRangeSq, now)
-	if not IsEntryValid(entry, entry.Player) then
-		return nil
-	end
+local PART_RESOLVE_INTERVAL = 0.25
 
-	local part = GetAimPart(entry)
-	if not part then
-		return nil
+-- Resolves every catalog part on the character into entry.PartMap, refreshed a few times a second
+-- instead of calling FindFirstChild for every part every frame.
+local function ResolveAimParts(entry, now)
+	local map = entry.PartMap
+	if (now - entry.LastPartResolve) < PART_RESOLVE_INTERVAL then
+		return map
 	end
+	entry.LastPartResolve = now
+	local char = entry.Character
+	for _, def in ipairs(AimPartCatalog) do
+		local found = false
+		for _, name in ipairs(def.names) do
+			local p = char:FindFirstChild(name)
+			if p and p:IsA("BasePart") then
+				found = p
+				break
+			end
+		end
+		map[def.key] = found
+	end
+	return map
+end
 
+local AimCands = {} -- scratch array reused every call; slots are { Key, Part, Pos, Dx, Dy, Px }
+
+-- Appends the part to AimCands when it is in range, in front of the camera and inside the FOV
+-- ring. Returns the new candidate count.
+local function ProbeAimPart(key, part, camPos, camForward, centerX, centerY, maxFovSq, maxRangeSq, count)
 	local aimPos = part.Position
-	if Config.Aimbot.Prediction > 0 then
-		aimPos = aimPos + (part.AssemblyLinearVelocity * Config.Aimbot.Prediction)
+	local prediction = Config.Aimbot.Prediction
+	if prediction > 0 then
+		aimPos = aimPos + (part.AssemblyLinearVelocity * prediction)
 	end
 	if aimPos ~= aimPos then
-		return nil
+		return count
 	end
 
 	local toTarget = aimPos - camPos
 	local distSq = toTarget.X * toTarget.X + toTarget.Y * toTarget.Y + toTarget.Z * toTarget.Z
 	if distSq > maxRangeSq or distSq < 0.0001 then
-		return nil
+		return count
 	end
 
 	local invDist = 1 / math.sqrt(distSq)
 	if (toTarget * invDist):Dot(camForward) <= 0.05 then
-		return nil
+		return count
 	end
 
 	local screenPos = Camera:WorldToViewportPoint(aimPos)
 	if screenPos.Z <= 0 then
-		return nil
+		return count
 	end
 
 	local dx = screenPos.X - centerX
 	local dy = screenPos.Y - centerY
 	local pxDistSq = dx * dx + dy * dy
 	if pxDistSq >= maxFovSq then
+		return count
+	end
+
+	count += 1
+	local c = AimCands[count]
+	if not c then
+		c = {}
+		AimCands[count] = c
+	end
+	c.Key, c.Part, c.Pos, c.Dx, c.Dy, c.Px = key, part, aimPos, dx, dy, pxDistSq
+	return count
+end
+
+-- Returns aimPos, dx, dy, pxDistSq of the chosen part, or nil when nothing is targetable.
+local function EvaluateAimEntry(entry, camPos, camForward, centerX, centerY, maxFovSq, maxRangeSq, now)
+	if Config.Ignore.Aimbot and IsIgnored(entry.Player) then
+		return nil
+	end
+	if not IsEntryValid(entry, entry.Player) then
 		return nil
 	end
 
-	if not IsAimVisible(entry, camPos, aimPos, now) then
+	-- cheap reject before any per-part work; a character is only a few studs across
+	local root = entry.RootPart
+	if (root.Position - camPos).Magnitude > Config.Aimbot.MaxRange + 12 then
 		return nil
 	end
 
-	return aimPos, dx, dy, pxDistSq
+	local parts = ResolveAimParts(entry, now)
+	local enabled = Config.Aimbot.Parts
+	local resolved, count = 0, 0
+	for _, def in ipairs(AimPartCatalog) do
+		if enabled[def.key] then
+			local part = parts[def.key]
+			if part and part.Parent then
+				resolved += 1
+				count = ProbeAimPart(def.key, part, camPos, camForward, centerX, centerY, maxFovSq, maxRangeSq, count)
+			end
+		end
+	end
+	if resolved == 0 then
+		-- none of the enabled parts exist on this rig: fall back to the root part
+		count = ProbeAimPart("Root", root, camPos, camForward, centerX, centerY, maxFovSq, maxRangeSq, count)
+	end
+	if count == 0 then
+		entry.AimPartKey = nil
+		return nil
+	end
+
+	OrderAimCandidates(AimCands, count, Config.Aimbot.PartMode, entry.AimPartKey, Config.Aimbot.PartSwitchPx)
+	for i = 1, count do
+		local c = AimCands[i]
+		-- line of sight is checked to where the part is now, not the predicted point
+		if IsAimVisible(entry, c.Key, camPos, c.Part.Position, now) then
+			entry.AimPartKey = c.Key
+			return c.Pos, c.Dx, c.Dy, c.Px
+		end
+	end
+	entry.AimPartKey = nil
+	return nil
 end
 
 local function GetBestTarget(camPos, camForward, centerX, centerY, now)
@@ -670,6 +935,7 @@ end
 
 --// Render Loop
 local lastESPUpdate = 0
+local lastAimWarn = 0
 
 local function OnRender(dt)
 	Camera = workspace.CurrentCamera
@@ -678,6 +944,7 @@ local function OnRender(dt)
 	end
 
 	local now = os.clock()
+	FrameId += 1
 
 	-- polled, so it works even when the game consumes the click, and can't get stuck on focus loss
 	local holdKey = Config.Aimbot.HoldKey
@@ -695,7 +962,11 @@ local function OnRender(dt)
 	local camCF = Camera.CFrame
 	local camPos = camCF.Position
 
-	StepAimbot(Camera, camCF, camPos, dt, now)
+	local aimOk, aimErr = pcall(StepAimbot, Camera, camCF, camPos, dt, now)
+	if not aimOk and (now - lastAimWarn) > 5 then
+		lastAimWarn = now
+		warn("[Lunyx] aimbot step failed: " .. tostring(aimErr))
+	end
 
 	if (now - lastESPUpdate) < Config.ESPInterval then
 		return
@@ -714,7 +985,7 @@ local function OnRender(dt)
 			continue
 		end
 
-		if not Config.Enabled or not IsEntryValid(entry, player) then
+		if not Config.Enabled or (Config.Ignore.ESP and IsIgnored(player)) or not IsEntryValid(entry, player) then
 			HideESP(data)
 			continue
 		end
@@ -769,7 +1040,7 @@ local function OnRender(dt)
 		end
 
 		if showHp then
-			local hp, maxHp = ReadHealth(entry)
+			local hp, maxHp = entry.Hp, entry.MaxHp
 			local hpRatio = math.clamp((hp or 0) / math.max(maxHp or 1, 1), 0, 1)
 			local barW = Config.HealthBar.Width
 			local barX = x - Config.HealthBar.Padding - barW
@@ -834,12 +1105,24 @@ end
 
 pcall(RunService.UnbindFromRenderStep, RunService, "LunyxRender")
 RunService:BindToRenderStep("LunyxRender", Enum.RenderPriority.Camera.Value + 1, OnRender)
+OnUnload(function()
+	RunService:UnbindFromRenderStep("LunyxRender")
+end)
 
 for _, p in ipairs(Players:GetPlayers()) do
 	CreatePlayerTracking(p)
 end
+OnUnload(function()
+	for player in pairs(PlayerCache) do
+		RemovePlayerTracking(player)
+	end
+end)
 local AddedConn = Players.PlayerAdded:Connect(CreatePlayerTracking)
 local RemovingConn = Players.PlayerRemoving:Connect(RemovePlayerTracking)
+OnUnload(function()
+	AddedConn:Disconnect()
+	RemovingConn:Disconnect()
+end)
 
 --// Settings UI
 local TweenService = game:GetService("TweenService")
@@ -847,19 +1130,31 @@ local HttpService = game:GetService("HttpService")
 
 local FM, FB = Enum.Font.GothamMedium, Enum.Font.GothamBold
 local LEFT, RIGHT = Enum.TextXAlignment.Left, Enum.TextXAlignment.Right
+local WHITE = Color3.new(1, 1, 1)
 
 local UI = {
-	Accent = Color3.fromRGB(115, 175, 255),
-	BgMain = Color3.fromRGB(12, 14, 20),
-	BgCard = Color3.fromRGB(22, 25, 34),
-	BgHover = Color3.fromRGB(30, 34, 46),
-	Border = Color3.fromRGB(38, 43, 58),
-	Text = Color3.fromRGB(240, 244, 255),
-	Muted = Color3.fromRGB(138, 148, 172),
-	Off = Color3.fromRGB(44, 49, 64),
+	Accent = Color3.fromRGB(138, 124, 255),
+	BgMain = Color3.fromRGB(9, 10, 15),
+	BgSide = Color3.fromRGB(12, 13, 19),
+	BgCard = Color3.fromRGB(17, 19, 27),
+	BgHover = Color3.fromRGB(27, 30, 43),
+	Border = Color3.fromRGB(34, 38, 54),
+	Text = Color3.fromRGB(240, 243, 255),
+	Muted = Color3.fromRGB(128, 136, 160),
+	Off = Color3.fromRGB(42, 46, 62),
 	Good = Color3.fromRGB(70, 235, 145),
 	Bad = Color3.fromRGB(245, 70, 95),
 }
+
+-- second gradient stop: the accent hue pushed a little around the wheel
+local function AccentB()
+	local h, s, v = UI.Accent:ToHSV()
+	return Color3.fromHSV((h + 0.09) % 1, s, v)
+end
+
+local function AccentGradient()
+	return ColorSequence.new(UI.Accent, AccentB())
+end
 
 -- extra config fields owned by the UI layer
 Config.Watermark = true
@@ -868,11 +1163,18 @@ Config.Aimbot.FOVColor = Config.Aimbot.FOVColor or FOVCircle.Color
 local Themed = {}
 local Refreshers = {}
 local UIConns = {}
+OnUnload(function()
+	for _, c in ipairs(UIConns) do
+		c:Disconnect()
+	end
+end)
 local Pages = {}
+local Groups = {}
 local TabButtons = {}
 local Listening = nil
 local menuOpen = true
 local minimized = false
+local minBusy = false
 local order = 0
 local CurrentTab = nil
 local activeSliderUpdater = nil
@@ -943,7 +1245,7 @@ local function KeyName(v)
 end
 
 --// Window
-local WIN_W, WIN_H, HEADER_H, SIDE_W = 540, 400, 44, 128
+local WIN_W, WIN_H, HEADER_H, SIDE_W = 580, 430, 48, 142
 
 local ScreenGui = Make("ScreenGui", {
 	Name = "LunyxESP_UI",
@@ -951,119 +1253,228 @@ local ScreenGui = Make("ScreenGui", {
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 	Parent = UIParent,
 })
+OnUnload(function()
+	ScreenGui:Destroy()
+end)
 
-local Main = Make("Frame", {
+local Main = Make("CanvasGroup", {
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.new(0.5, 0, 0.5, 0),
 	Size = UDim2.fromOffset(WIN_W, WIN_H),
 	BackgroundColor3 = UI.BgMain,
 	BorderSizePixel = 0,
-	ClipsDescendants = true,
+	GroupTransparency = 1,
 	Parent = ScreenGui,
 })
-Round(Main, 10)
-Stroke(Main, UI.Border, 1)
-local MainScale = Make("UIScale", { Scale = 0.92, Parent = Main })
+Round(Main, 12)
+local MainStroke = Stroke(Main, WHITE, 1.5)
+MainStroke.Transparency = 0.2
+local MainStrokeGrad = Make("UIGradient", { Rotation = 35, Parent = MainStroke })
+Theme(function()
+	MainStrokeGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, UI.Accent),
+		ColorSequenceKeypoint.new(0.5, UI.Border),
+		ColorSequenceKeypoint.new(1, AccentB()),
+	})
+end)
+local MainScale = Make("UIScale", { Scale = 0.94, Parent = Main })
 
-local TopLine = Make("Frame", { Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0, ZIndex = 5, Parent = Main })
-Make("UIGradient", {
+local TopLine = Make("Frame", { Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 5, Parent = Main })
+local TopGrad = Make("UIGradient", {
 	Transparency = NumberSequence.new({
 		NumberSequenceKeypoint.new(0, 1),
-		NumberSequenceKeypoint.new(0.2, 0),
-		NumberSequenceKeypoint.new(0.8, 0),
+		NumberSequenceKeypoint.new(0.15, 0),
+		NumberSequenceKeypoint.new(0.85, 0),
 		NumberSequenceKeypoint.new(1, 1),
 	}),
 	Parent = TopLine,
 })
-Theme(function() TopLine.BackgroundColor3 = UI.Accent end)
+Theme(function() TopGrad.Color = AccentGradient() end)
 
 local Header = Make("Frame", { Position = UDim2.fromOffset(0, 2), Size = UDim2.new(1, 0, 0, HEADER_H - 2), BackgroundTransparency = 1, Parent = Main })
 
-local StatusDot = Make("Frame", {
-	Size = UDim2.fromOffset(8, 8),
-	Position = UDim2.new(0, 16, 0.5, -4),
-	BorderSizePixel = 0,
-	BackgroundColor3 = Config.Enabled and UI.Good or UI.Muted,
-	Parent = Header,
+local Logo = Make("Frame", {
+	Size = UDim2.fromOffset(26, 26), Position = UDim2.new(0, 14, 0.5, -13),
+	BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = Header,
 })
-Round(StatusDot, 4)
-
+Round(Logo, 7)
+local LogoGrad = Make("UIGradient", { Rotation = 45, Parent = Logo })
+Theme(function() LogoGrad.Color = AccentGradient() end)
 Make("TextLabel", {
-	Size = UDim2.fromOffset(56, HEADER_H - 2), Position = UDim2.fromOffset(32, 0), BackgroundTransparency = 1,
-	Font = FB, Text = "LUNYX", TextColor3 = UI.Text, TextSize = 14, TextXAlignment = LEFT, Parent = Header,
+	Size = UDim2.fromOffset(26, 26), BackgroundTransparency = 1, Font = FB, Text = "L",
+	TextColor3 = WHITE, TextSize = 14, Parent = Logo,
 })
-local Sub = Make("TextLabel", {
-	Size = UDim2.fromOffset(60, HEADER_H - 2), Position = UDim2.fromOffset(88, 0), BackgroundTransparency = 1,
-	Font = FM, Text = "// v0.0.1", TextSize = 12, TextXAlignment = LEFT, Parent = Header,
+
+local Title = Make("TextLabel", {
+	Size = UDim2.fromOffset(60, HEADER_H - 2), Position = UDim2.fromOffset(48, 0), BackgroundTransparency = 1,
+	Font = FB, Text = "LUNYX", TextColor3 = WHITE, TextSize = 15, TextXAlignment = LEFT, Parent = Header,
 })
-Theme(function() Sub.TextColor3 = UI.Accent end)
+local TitleGrad = Make("UIGradient", { Parent = Title })
+Theme(function() TitleGrad.Color = AccentGradient() end)
+
+local VersionPill = Make("TextLabel", {
+	Position = UDim2.new(0, 108, 0.5, -9), Size = UDim2.fromOffset(0, 18), AutomaticSize = Enum.AutomaticSize.X,
+	BackgroundColor3 = UI.BgCard, Font = FM, Text = "v" .. VERSION, TextColor3 = UI.Muted, TextSize = 10, Parent = Header,
+})
+Round(VersionPill, 9)
+Make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), Parent = VersionPill })
+
+local HeaderRight = Make("Frame", {
+	AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(0, 26),
+	AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1, Parent = Header,
+})
+Make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right,
+	VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder,
+	Parent = HeaderRight,
+})
 
 local KeyHint = Make("TextLabel", {
-	Size = UDim2.new(0, 90, 1, 0), Position = UDim2.new(1, -138, 0, 0), BackgroundTransparency = 1,
-	Font = FM, TextColor3 = UI.Muted, TextSize = 10, TextXAlignment = RIGHT, Parent = Header,
+	LayoutOrder = 1, Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
+	Font = FM, TextColor3 = UI.Muted, TextSize = 10, TextXAlignment = RIGHT, Parent = HeaderRight,
 })
 local function UpdateKeyHint()
 	KeyHint.Text = "[" .. KeyName(Config.ToggleKey) .. "]"
 end
 UpdateKeyHint()
 
-local MinimizeBtn = Make("TextButton", {
-	Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -36, 0.5, -12), BackgroundColor3 = UI.BgCard,
-	AutoButtonColor = false, Font = FB, Text = "-", TextColor3 = UI.Text, TextSize = 14, Parent = Header,
+local StatusPill = Make("Frame", {
+	LayoutOrder = 2, Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X,
+	BackgroundColor3 = UI.BgCard, BorderSizePixel = 0, Parent = HeaderRight,
 })
-Round(MinimizeBtn, 6)
-MinimizeBtn.MouseEnter:Connect(function() Tween(MinimizeBtn, { BackgroundColor3 = UI.BgHover }, 0.12) end)
-MinimizeBtn.MouseLeave:Connect(function() Tween(MinimizeBtn, { BackgroundColor3 = UI.BgCard }, 0.12) end)
+Round(StatusPill, 12)
+Stroke(StatusPill, UI.Border, 1)
+Make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = StatusPill })
+Make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center,
+	Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = StatusPill,
+})
+local StatusDot = Make("Frame", { LayoutOrder = 1, Size = UDim2.fromOffset(7, 7), BorderSizePixel = 0, Parent = StatusPill })
+Round(StatusDot, 4)
+local StatusText = Make("TextLabel", {
+	LayoutOrder = 2, Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
+	Font = FB, TextSize = 10, Parent = StatusPill,
+})
+local function UpdateStatus()
+	local on = Config.Enabled
+	StatusDot.BackgroundColor3 = on and UI.Good or UI.Muted
+	StatusText.Text = on and "ESP ON" or "ESP OFF"
+	StatusText.TextColor3 = on and UI.Good or UI.Muted
+end
+UpdateStatus()
+
+local function HeaderButton(text, layoutOrder, hoverColor)
+	local btn = Make("TextButton", {
+		LayoutOrder = layoutOrder, Size = UDim2.fromOffset(26, 26), BackgroundColor3 = UI.BgCard,
+		AutoButtonColor = false, Font = FB, Text = text, TextColor3 = UI.Muted, TextSize = 14, Parent = HeaderRight,
+	})
+	Round(btn, 7)
+	Stroke(btn, UI.Border, 1)
+	btn.MouseEnter:Connect(function()
+		Tween(btn, { BackgroundColor3 = UI.BgHover, TextColor3 = hoverColor or UI.Text }, 0.12)
+	end)
+	btn.MouseLeave:Connect(function()
+		Tween(btn, { BackgroundColor3 = UI.BgCard, TextColor3 = UI.Muted }, 0.12)
+	end)
+	return btn
+end
+local MinimizeBtn = HeaderButton("-", 3)
+local CloseBtn = HeaderButton("×", 4, UI.Bad)
 
 Make("Frame", { Position = UDim2.fromOffset(0, HEADER_H), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = UI.Border, BorderSizePixel = 0, Parent = Main })
-Make("Frame", { Position = UDim2.fromOffset(SIDE_W, HEADER_H + 1), Size = UDim2.new(0, 1, 1, -(HEADER_H + 1)), BackgroundColor3 = UI.Border, BorderSizePixel = 0, Parent = Main })
 
-local Sidebar = Make("Frame", { Position = UDim2.fromOffset(0, HEADER_H + 1), Size = UDim2.new(0, SIDE_W, 1, -(HEADER_H + 1)), BackgroundTransparency = 1, Parent = Main })
-Make("UIPadding", { PaddingTop = UDim.new(0, 10), PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), Parent = Sidebar })
-Make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = Sidebar })
+local Sidebar = Make("Frame", {
+	Position = UDim2.fromOffset(0, HEADER_H + 1), Size = UDim2.new(0, SIDE_W, 1, -(HEADER_H + 1)),
+	BackgroundColor3 = UI.BgSide, BorderSizePixel = 0, ClipsDescendants = true, Parent = Main,
+})
+Make("Frame", { Position = UDim2.new(1, -1, 0, 0), Size = UDim2.new(0, 1, 1, 0), BackgroundColor3 = UI.Border, BorderSizePixel = 0, Parent = Sidebar })
+
+local TabList = Make("Frame", { Size = UDim2.new(1, 0, 1, -72), BackgroundTransparency = 1, Parent = Sidebar })
+Make("UIPadding", { PaddingTop = UDim.new(0, 12), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 11), Parent = TabList })
+Make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = TabList })
+
+local Footer = Make("Frame", {
+	Position = UDim2.new(0, 10, 1, -62), Size = UDim2.new(1, -21, 0, 52),
+	BackgroundColor3 = UI.BgCard, BorderSizePixel = 0, Parent = Sidebar,
+})
+Round(Footer, 8)
+Stroke(Footer, UI.Border, 1)
+local function FooterRow(y, name)
+	Make("TextLabel", {
+		Position = UDim2.fromOffset(10, y), Size = UDim2.new(0.5, 0, 0, 16), BackgroundTransparency = 1,
+		Font = FM, Text = name, TextColor3 = UI.Muted, TextSize = 10, TextXAlignment = LEFT, Parent = Footer,
+	})
+	local value = Make("TextLabel", {
+		Position = UDim2.new(0.5, 0, 0, y), Size = UDim2.new(0.5, -10, 0, 16), BackgroundTransparency = 1,
+		Font = FB, Text = "-", TextSize = 11, TextXAlignment = RIGHT, Parent = Footer,
+	})
+	Theme(function() value.TextColor3 = UI.Accent end)
+	return value
+end
+local InfoFps = FooterRow(7, "FPS")
+local InfoPlayers = FooterRow(29, "PLAYERS")
 
 local Content = Make("Frame", {
-	Position = UDim2.fromOffset(SIDE_W + 1, HEADER_H + 1), Size = UDim2.new(1, -(SIDE_W + 1), 1, -(HEADER_H + 1)),
+	Position = UDim2.fromOffset(SIDE_W, HEADER_H + 1), Size = UDim2.new(1, -SIDE_W, 1, -(HEADER_H + 1)),
 	BackgroundTransparency = 1, ClipsDescendants = true, Parent = Main,
 })
 
 --// Toast + Watermark
 local Toast = Make("TextLabel", {
-	AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -30), Size = UDim2.fromOffset(240, 30),
-	BackgroundColor3 = UI.BgCard, BackgroundTransparency = 1, TextTransparency = 1,
+	AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -36), Size = UDim2.fromOffset(0, 34),
+	AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = UI.BgCard, BackgroundTransparency = 1, TextTransparency = 1,
 	Font = FM, Text = "", TextColor3 = UI.Text, TextSize = 12, ZIndex = 10, Parent = ScreenGui,
 })
-Round(Toast, 8)
+Round(Toast, 17)
+Make("UIPadding", { PaddingLeft = UDim.new(0, 18), PaddingRight = UDim.new(0, 18), Parent = Toast })
+local ToastStroke = Stroke(Toast, UI.Accent, 1.5)
+ToastStroke.Transparency = 1
+Theme(function() ToastStroke.Color = UI.Accent end)
 local toastToken = 0
 local function Notify(msg)
 	toastToken += 1
 	local mine = toastToken
 	Toast.Text = msg
 	Tween(Toast, { BackgroundTransparency = 0.05, TextTransparency = 0 }, 0.15)
+	Tween(ToastStroke, { Transparency = 0.2 }, 0.15)
 	task.delay(1.8, function()
 		if toastToken == mine and Toast.Parent then
 			Tween(Toast, { BackgroundTransparency = 1, TextTransparency = 1 }, 0.3)
+			Tween(ToastStroke, { Transparency = 1 }, 0.3)
 		end
 	end)
 end
 
 local Watermark = Make("TextLabel", {
-	Position = UDim2.fromOffset(16, 16), Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X,
-	BackgroundColor3 = UI.BgMain, BackgroundTransparency = 0.15, Font = FM, TextColor3 = UI.Text, TextSize = 12,
-	Text = "LUNYX  |  v0.0.1", Visible = Config.Watermark, Parent = ScreenGui,
+	Position = UDim2.fromOffset(16, 16), Size = UDim2.fromOffset(0, 28), AutomaticSize = Enum.AutomaticSize.X,
+	BackgroundColor3 = UI.BgMain, BackgroundTransparency = 0.1, Font = FM, TextColor3 = UI.Text, TextSize = 12,
+	Text = "LUNYX  |  v" .. VERSION, Visible = Config.Watermark, ClipsDescendants = true, Parent = ScreenGui,
 })
-Round(Watermark, 6)
+Round(Watermark, 8)
 Stroke(Watermark, UI.Border, 1)
-Make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = Watermark })
+Make("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12), Parent = Watermark })
+-- padding shifts child origin by 12px, so the accent line is pulled back out to the label edges
+local WmLine = Make("Frame", {
+	Position = UDim2.new(0, -12, 1, -2), Size = UDim2.new(1, 24, 0, 2), BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = Watermark,
+})
+local WmGrad = Make("UIGradient", { Parent = WmLine })
+Theme(function() WmGrad.Color = AccentGradient() end)
 
 local fpsAcc, fpsFrames = 0, 0
 UIConns[#UIConns + 1] = RunService.Heartbeat:Connect(function(dt)
+	if Main.Visible then
+		TopGrad.Offset = Vector2.new(math.sin(os.clock() * 0.9) * 0.3, 0)
+	end
 	fpsAcc += dt
 	fpsFrames += 1
 	if fpsAcc >= 0.5 then
+		local fps = math.floor(fpsFrames / fpsAcc + 0.5)
+		local count = #Players:GetPlayers()
 		if Watermark.Visible then
-			Watermark.Text = string.format("LUNYX  |  v0.0.1  |  %d fps  |  %d players", math.floor(fpsFrames / fpsAcc + 0.5), #Players:GetPlayers())
+			Watermark.Text = string.format("LUNYX  |  v%s  |  %d fps  |  %d players", VERSION, fps, count)
 		end
+		InfoFps.Text = tostring(fps)
+		InfoPlayers.Text = tostring(count)
 		fpsAcc, fpsFrames = 0, 0
 	end
 end)
@@ -1073,9 +1484,11 @@ local function SetMenu(open)
 	menuOpen = open
 	if open then
 		Main.Visible = true
-		Tween(MainScale, { Scale = 1 }, 0.18, Enum.EasingStyle.Back)
+		Tween(MainScale, { Scale = 1 }, 0.22, Enum.EasingStyle.Back)
+		Tween(Main, { GroupTransparency = 0 }, 0.18)
 	else
-		local tw = Tween(MainScale, { Scale = 0.92 }, 0.12)
+		Tween(MainScale, { Scale = 0.94 }, 0.14)
+		local tw = Tween(Main, { GroupTransparency = 1 }, 0.14)
 		tw.Completed:Connect(function()
 			if not menuOpen then
 				Main.Visible = false
@@ -1085,13 +1498,25 @@ local function SetMenu(open)
 end
 
 MinimizeBtn.MouseButton1Click:Connect(function()
+	if minBusy then
+		return
+	end
+	minBusy = true
 	minimized = not minimized
 	MinimizeBtn.Text = minimized and "+" or "-"
 	local shift = (WIN_H - HEADER_H) / 2
-	Tween(Main, {
+	local tw = Tween(Main, {
 		Size = UDim2.fromOffset(WIN_W, minimized and HEADER_H or WIN_H),
 		Position = Main.Position + UDim2.fromOffset(0, minimized and -shift or shift),
 	}, 0.2)
+	tw.Completed:Connect(function()
+		minBusy = false
+	end)
+end)
+
+CloseBtn.MouseButton1Click:Connect(function()
+	SetMenu(false)
+	Notify("Menu hidden - press " .. KeyName(Config.ToggleKey) .. " to open")
 end)
 
 Header.InputBegan:Connect(function(input)
@@ -1107,12 +1532,12 @@ local SelectTab
 
 local function CreatePage(name)
 	local page = Make("ScrollingFrame", {
-		Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+		Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 2,
 		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
 		Visible = false, Parent = Content,
 	})
-	Make("UIPadding", { PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10), PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 14), Parent = page })
-	Make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = page })
+	Make("UIPadding", { PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12), PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 16), Parent = page })
+	Make("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder, Parent = page })
 	Theme(function() page.ScrollBarImageColor3 = UI.Accent end)
 	Pages[name] = page
 	return page
@@ -1120,20 +1545,21 @@ end
 
 local function AddTab(name, idx)
 	local btn = Make("TextButton", {
-		LayoutOrder = idx, Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = UI.BgCard, BackgroundTransparency = 1,
-		AutoButtonColor = false, Text = "", Parent = Sidebar,
+		LayoutOrder = idx, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = UI.Accent, BackgroundTransparency = 1,
+		AutoButtonColor = false, Text = "", Parent = TabList,
 	})
-	Round(btn, 7)
+	Round(btn, 8)
+	Theme(function() btn.BackgroundColor3 = UI.Accent end)
 	local bar = Make("Frame", { Size = UDim2.fromOffset(3, 16), Position = UDim2.new(0, 0, 0.5, -8), BorderSizePixel = 0, BackgroundTransparency = 1, Parent = btn })
 	Round(bar, 2)
 	Theme(function() bar.BackgroundColor3 = UI.Accent end)
 	local label = Make("TextLabel", {
-		Size = UDim2.new(1, -14, 1, 0), Position = UDim2.fromOffset(14, 0), BackgroundTransparency = 1,
-		Font = FM, Text = name, TextColor3 = UI.Muted, TextSize = 12, TextXAlignment = LEFT, Parent = btn,
+		Size = UDim2.new(1, -16, 1, 0), Position = UDim2.fromOffset(16, 0), BackgroundTransparency = 1,
+		Font = FB, Text = name, TextColor3 = UI.Muted, TextSize = 12, TextXAlignment = LEFT, Parent = btn,
 	})
 	TabButtons[name] = { Btn = btn, Bar = bar, Label = label }
 	btn.MouseEnter:Connect(function()
-		if CurrentTab ~= name then Tween(btn, { BackgroundTransparency = 0.6 }, 0.12) end
+		if CurrentTab ~= name then Tween(btn, { BackgroundTransparency = 0.94 }, 0.12) end
 	end)
 	btn.MouseLeave:Connect(function()
 		if CurrentTab ~= name then Tween(btn, { BackgroundTransparency = 1 }, 0.12) end
@@ -1149,51 +1575,68 @@ SelectTab = function(name)
 	for n, t in pairs(TabButtons) do
 		local active = (n == name)
 		Tween(t.Bar, { BackgroundTransparency = active and 0 or 1 }, 0.15)
-		Tween(t.Btn, { BackgroundTransparency = active and 0 or 1 }, 0.15)
+		Tween(t.Btn, { BackgroundTransparency = active and 0.86 or 1 }, 0.15)
 		Tween(t.Label, { TextColor3 = active and UI.Text or UI.Muted }, 0.15)
 	end
 end
 
---// Controls
+--// Controls (rows live inside a rounded group card created by AddSection)
 local function NewRow(page, height)
 	order += 1
 	local row = Make("Frame", {
-		LayoutOrder = order, Size = UDim2.new(1, 0, 0, height), BackgroundColor3 = UI.BgCard,
-		BorderSizePixel = 0, ClipsDescendants = true, Parent = page,
+		LayoutOrder = order, Size = UDim2.new(1, 0, 0, height), BackgroundColor3 = UI.BgHover,
+		BackgroundTransparency = 1, BorderSizePixel = 0, ClipsDescendants = true, Parent = Groups[page] or page,
 	})
-	Round(row, 7)
+	Make("Frame", {
+		Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -28, 0, 1), BackgroundColor3 = UI.Border,
+		BackgroundTransparency = 0.45, BorderSizePixel = 0, Parent = row,
+	})
 	return row
 end
 
 local function Hover(row, target)
-	target.MouseEnter:Connect(function() Tween(row, { BackgroundColor3 = UI.BgHover }, 0.12) end)
-	target.MouseLeave:Connect(function() Tween(row, { BackgroundColor3 = UI.BgCard }, 0.12) end)
+	target.MouseEnter:Connect(function() Tween(row, { BackgroundTransparency = 0.6 }, 0.12) end)
+	target.MouseLeave:Connect(function() Tween(row, { BackgroundTransparency = 1 }, 0.12) end)
 end
 
 local function RowLabel(row, text, widthScale)
 	return Make("TextLabel", {
-		Size = UDim2.new(widthScale or 0.6, 0, 0, 32), Position = UDim2.fromOffset(12, 0), BackgroundTransparency = 1,
+		Size = UDim2.new(widthScale or 0.6, 0, 0, 34), Position = UDim2.fromOffset(14, 0), BackgroundTransparency = 1,
 		Font = FM, Text = text, TextColor3 = UI.Text, TextSize = 12, TextXAlignment = LEFT, Parent = row,
 	})
 end
 
 local function AddSection(page, text)
 	order += 1
+	local group = Make("Frame", {
+		LayoutOrder = order, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = UI.BgCard, BorderSizePixel = 0, ClipsDescendants = true, Parent = page,
+	})
+	Round(group, 9)
+	Stroke(group, UI.Border, 1)
+	Make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = group })
+
+	local head = Make("Frame", { LayoutOrder = 0, Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Parent = group })
+	local mark = Make("Frame", { Position = UDim2.fromOffset(14, 10), Size = UDim2.fromOffset(3, 11), BorderSizePixel = 0, Parent = head })
+	Round(mark, 2)
+	Theme(function() mark.BackgroundColor3 = UI.Accent end)
 	local sec = Make("TextLabel", {
-		LayoutOrder = order, Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Font = FB,
-		Text = string.upper(text), TextSize = 10, TextXAlignment = LEFT, Parent = page,
+		Position = UDim2.fromOffset(24, 0), Size = UDim2.new(1, -38, 1, 0), BackgroundTransparency = 1, Font = FB,
+		Text = string.upper(text), TextSize = 10, TextXAlignment = LEFT, Parent = head,
 	})
 	Theme(function() sec.TextColor3 = UI.Accent end)
+
+	Groups[page] = group
 end
 
 local function AddToggle(page, labelText, path, onChange)
-	local row = NewRow(page, 32)
+	local row = NewRow(page, 34)
 	local btn = Make("TextButton", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "", Parent = row })
 	RowLabel(row, labelText, 0.75)
-	local pill = Make("Frame", { Size = UDim2.fromOffset(34, 18), Position = UDim2.new(1, -46, 0.5, -9), BorderSizePixel = 0, Parent = row })
-	Round(pill, 9)
-	local knob = Make("Frame", { Size = UDim2.fromOffset(14, 14), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Parent = pill })
-	Round(knob, 7)
+	local pill = Make("Frame", { Size = UDim2.fromOffset(36, 20), Position = UDim2.new(1, -50, 0.5, -10), BorderSizePixel = 0, Parent = row })
+	Round(pill, 10)
+	local knob = Make("Frame", { Size = UDim2.fromOffset(16, 16), BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = pill })
+	Round(knob, 8)
 
 	local function Render(animate)
 		local state = GetPath(path) == true
@@ -1201,7 +1644,7 @@ local function AddToggle(page, labelText, path, onChange)
 		local pos = state and UDim2.fromOffset(18, 2) or UDim2.fromOffset(2, 2)
 		if animate then
 			Tween(pill, { BackgroundColor3 = color }, 0.15)
-			Tween(knob, { Position = pos }, 0.15)
+			Tween(knob, { Position = pos }, 0.15, Enum.EasingStyle.Back)
 		else
 			pill.BackgroundColor3 = color
 			knob.Position = pos
@@ -1217,6 +1660,7 @@ local function AddToggle(page, labelText, path, onChange)
 		Render(true)
 		if onChange then onChange(v) end
 	end)
+	return Render
 end
 
 local function AddSlider(page, labelText, path, minVal, maxVal, step, suffix, onChange)
@@ -1224,25 +1668,30 @@ local function AddSlider(page, labelText, path, minVal, maxVal, step, suffix, on
 	local decimals = step >= 1 and 0 or (step >= 0.1 and 1 or 2)
 	local fmt = "%." .. decimals .. "f"
 
-	local row = NewRow(page, 46)
+	local row = NewRow(page, 52)
 	Make("TextLabel", {
-		Size = UDim2.new(0.6, 0, 0, 20), Position = UDim2.fromOffset(12, 5), BackgroundTransparency = 1,
+		Size = UDim2.new(0.6, 0, 0, 22), Position = UDim2.fromOffset(14, 6), BackgroundTransparency = 1,
 		Font = FM, Text = labelText, TextColor3 = UI.Text, TextSize = 12, TextXAlignment = LEFT, Parent = row,
 	})
 	local valueLabel = Make("TextLabel", {
-		Size = UDim2.new(0.4, -12, 0, 20), Position = UDim2.new(0.6, 0, 0, 5), BackgroundTransparency = 1,
-		Font = FB, TextSize = 12, TextXAlignment = RIGHT, Parent = row,
+		AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 7), Size = UDim2.fromOffset(0, 20),
+		AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = UI.BgHover, Font = FB, TextSize = 11, Parent = row,
 	})
+	Round(valueLabel, 6)
+	Make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), Parent = valueLabel })
 	Theme(function() valueLabel.TextColor3 = UI.Accent end)
 
-	local hit = Make("TextButton", { Size = UDim2.new(1, -24, 0, 20), Position = UDim2.fromOffset(12, 24), BackgroundTransparency = 1, Text = "", Parent = row })
-	local track = Make("Frame", { Size = UDim2.new(1, 0, 0, 6), Position = UDim2.new(0, 0, 0.5, -3), BackgroundColor3 = UI.Off, BorderSizePixel = 0, Parent = hit })
-	Round(track, 3)
-	local fill = Make("Frame", { Size = UDim2.new(0, 0, 1, 0), BorderSizePixel = 0, Parent = track })
-	Round(fill, 3)
-	Theme(function() fill.BackgroundColor3 = UI.Accent end)
-	local knob = Make("Frame", { Size = UDim2.fromOffset(12, 12), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Parent = track })
+	local hit = Make("TextButton", { Size = UDim2.new(1, -28, 0, 20), Position = UDim2.fromOffset(14, 28), BackgroundTransparency = 1, Text = "", Parent = row })
+	local track = Make("Frame", { Size = UDim2.new(1, 0, 0, 4), Position = UDim2.new(0, 0, 0.5, -2), BackgroundColor3 = UI.Off, BorderSizePixel = 0, Parent = hit })
+	Round(track, 2)
+	local fill = Make("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = track })
+	Round(fill, 2)
+	local fillGrad = Make("UIGradient", { Parent = fill })
+	Theme(function() fillGrad.Color = AccentGradient() end)
+	local knob = Make("Frame", { Size = UDim2.fromOffset(12, 12), BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 2, Parent = track })
 	Round(knob, 6)
+	local knobStroke = Stroke(knob, UI.Accent, 2)
+	Theme(function() knobStroke.Color = UI.Accent end)
 
 	local function Show(val)
 		local pct = math.clamp((val - minVal) / (maxVal - minVal), 0, 1)
@@ -1274,13 +1723,15 @@ local function AddSlider(page, labelText, path, minVal, maxVal, step, suffix, on
 end
 
 local function AddCycle(page, labelText, path, options, onChange)
-	local row = NewRow(page, 32)
+	local row = NewRow(page, 34)
 	local btn = Make("TextButton", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "", Parent = row })
 	RowLabel(row, labelText, 0.5)
 	local tag = Make("TextLabel", {
-		Size = UDim2.new(0.45, -12, 1, 0), Position = UDim2.new(0.55, 0, 0, 0), BackgroundTransparency = 1,
-		Font = FB, TextSize = 11, TextXAlignment = RIGHT, Parent = row,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(0, 22),
+		AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = UI.BgHover, Font = FB, TextSize = 11, Parent = row,
 	})
+	Round(tag, 6)
+	Make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = tag })
 	Theme(function() tag.TextColor3 = UI.Accent end)
 
 	local function Render()
@@ -1310,21 +1761,24 @@ local function AddCycle(page, labelText, path, options, onChange)
 end
 
 local function AddKeybind(page, labelText, path, allowMouse, onChange)
-	local row = NewRow(page, 32)
+	local row = NewRow(page, 34)
 	local btn = Make("TextButton", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "", Parent = row })
 	RowLabel(row, labelText, 0.55)
 	local tag = Make("TextLabel", {
-		Size = UDim2.fromOffset(92, 20), Position = UDim2.new(1, -104, 0.5, -10), BackgroundColor3 = UI.Off,
-		Font = FB, TextSize = 11, Parent = row,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(100, 22),
+		BackgroundColor3 = UI.BgHover, Font = FB, TextSize = 11, Parent = row,
 	})
-	Round(tag, 5)
+	Round(tag, 6)
+	local tagStroke = Stroke(tag, UI.Border, 1)
 	Theme(function() tag.TextColor3 = UI.Accent end)
 
 	local function Render()
 		if Listening and Listening.Tag == tag then
 			tag.Text = "press a key..."
+			tagStroke.Color = UI.Accent
 		else
 			tag.Text = KeyName(GetPath(path))
+			tagStroke.Color = UI.Border
 		end
 	end
 	Render()
@@ -1368,7 +1822,7 @@ local function AddKeybind(page, labelText, path, allowMouse, onChange)
 end
 
 local function AddButton(page, labelText, callback, color)
-	local row = NewRow(page, 32)
+	local row = NewRow(page, 34)
 	local btn = Make("TextButton", {
 		Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Font = FB, Text = labelText, TextSize = 12, Parent = row,
 	})
@@ -1382,12 +1836,12 @@ local function AddButton(page, labelText, callback, color)
 end
 
 local function AddColor(page, labelText, get, set)
-	local COLLAPSED, EXPANDED = 32, 118
+	local COLLAPSED, EXPANDED = 34, 128
 	local row = NewRow(page, COLLAPSED)
 	local head = Make("TextButton", { Size = UDim2.new(1, 0, 0, COLLAPSED), BackgroundTransparency = 1, Text = "", Parent = row })
 	RowLabel(row, labelText, 0.7)
-	local swatch = Make("Frame", { Size = UDim2.fromOffset(34, 16), Position = UDim2.new(1, -46, 0, 8), BorderSizePixel = 0, Parent = row })
-	Round(swatch, 5)
+	local swatch = Make("Frame", { Size = UDim2.fromOffset(36, 18), Position = UDim2.new(1, -50, 0, 8), BorderSizePixel = 0, Parent = row })
+	Round(swatch, 6)
 	Stroke(swatch, UI.Border, 1)
 
 	local h, s, v = get():ToHSV()
@@ -1405,14 +1859,14 @@ local function AddColor(page, labelText, get, set)
 
 	local function AddBar(key, y, text, onValue)
 		Make("TextLabel", {
-			Size = UDim2.fromOffset(16, 20), Position = UDim2.fromOffset(12, y), BackgroundTransparency = 1,
+			Size = UDim2.fromOffset(16, 20), Position = UDim2.fromOffset(14, y), BackgroundTransparency = 1,
 			Font = FB, Text = text, TextColor3 = UI.Muted, TextSize = 10, Parent = row,
 		})
-		local hit = Make("TextButton", { Size = UDim2.new(1, -52, 0, 20), Position = UDim2.fromOffset(32, y), BackgroundTransparency = 1, Text = "", Parent = row })
-		local track = Make("Frame", { Size = UDim2.new(1, 0, 0, 8), Position = UDim2.new(0, 0, 0.5, -4), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Parent = hit })
+		local hit = Make("TextButton", { Size = UDim2.new(1, -48, 0, 20), Position = UDim2.fromOffset(34, y), BackgroundTransparency = 1, Text = "", Parent = row })
+		local track = Make("Frame", { Size = UDim2.new(1, 0, 0, 8), Position = UDim2.new(0, 0, 0.5, -4), BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = hit })
 		Round(track, 4)
 		local grad = Make("UIGradient", { Parent = track })
-		local marker = Make("Frame", { Size = UDim2.fromOffset(10, 10), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Parent = track })
+		local marker = Make("Frame", { Size = UDim2.fromOffset(10, 10), BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = track })
 		Round(marker, 5)
 		Stroke(marker, Color3.fromRGB(8, 10, 14), 1)
 		bars[key] = { Marker = marker, Grad = grad }
@@ -1430,9 +1884,9 @@ local function AddColor(page, labelText, get, set)
 			end
 		end)
 	end
-	AddBar("H", 38, "H", function(p) h = p end)
-	AddBar("S", 64, "S", function(p) s = p end)
-	AddBar("V", 90, "V", function(p) v = p end)
+	AddBar("H", 44, "H", function(p) h = p end)
+	AddBar("S", 70, "S", function(p) s = p end)
+	AddBar("V", 96, "V", function(p) v = p end)
 
 	local rainbow = {}
 	for k = 0, 6 do
@@ -1452,6 +1906,196 @@ local function AddColor(page, labelText, get, set)
 		Tween(row, { Size = UDim2.new(1, 0, 0, expanded and EXPANDED or COLLAPSED) }, 0.18)
 	end)
 end
+
+--// Ignore list UI
+local function AddInfo(page, labelText)
+	local row = NewRow(page, 34)
+	RowLabel(row, labelText, 0.6)
+	local tag = Make("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(0, 22),
+		AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = UI.BgHover, Font = FB, TextSize = 11, Text = "0", Parent = row,
+	})
+	Round(tag, 6)
+	Make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = tag })
+	Theme(function() tag.TextColor3 = UI.Accent end)
+	return function(text)
+		tag.Text = text
+	end
+end
+
+local IgnorePage = nil -- set when the page is built; its last section card holds the live player rows
+local IgnoreRows = {} -- [userId] = { Row, Name, Player, SetLabel, SetDistance, Render }
+local IgnoreHovered = nil -- row under the cursor; the list holds its order while one is set
+local SetIgnoreCount = function(_) end
+local SyncIgnorePage
+
+local function CountIgnored()
+	local n = 0
+	for _ in pairs(Config.Ignore.List) do
+		n += 1
+	end
+	return n
+end
+
+local function IgnoreLabelText(player, name)
+	if player then
+		if player.DisplayName ~= player.Name then
+			return ("%s (@%s)"):format(player.DisplayName, player.Name)
+		end
+		return player.Name
+	end
+	return ("@%s  (not in server)"):format(name)
+end
+
+local function CreateIgnoreRow(userId, name)
+	local row = NewRow(IgnorePage, 34)
+	local btn = Make("TextButton", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "", Parent = row })
+	local label = RowLabel(row, "", 0.6)
+	local distLabel = Make("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -62, 0.5, 0), Size = UDim2.fromOffset(60, 20),
+		BackgroundTransparency = 1, Font = FM, Text = "", TextColor3 = UI.Muted, TextSize = 11, TextXAlignment = RIGHT, Parent = row,
+	})
+	local pill = Make("Frame", { Size = UDim2.fromOffset(36, 20), Position = UDim2.new(1, -50, 0.5, -10), BorderSizePixel = 0, Parent = row })
+	Round(pill, 10)
+	local knob = Make("Frame", { Size = UDim2.fromOffset(16, 16), BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = pill })
+	Round(knob, 8)
+
+	local rec = { Row = row, Name = name }
+	local shown = nil
+
+	function rec.SetLabel(player)
+		label.Text = IgnoreLabelText(player, rec.Name)
+		label.TextColor3 = player and UI.Text or UI.Muted
+	end
+
+	function rec.SetDistance(dist)
+		distLabel.Text = dist and ("%d st"):format(math.floor(dist + 0.5)) or ""
+	end
+
+	function rec.Render(animate, force)
+		local state = Config.Ignore.List[userId] ~= nil
+		if shown == state and not force then
+			return
+		end
+		shown = state
+		local color = state and UI.Accent or UI.Off
+		local pos = state and UDim2.fromOffset(18, 2) or UDim2.fromOffset(2, 2)
+		if animate then
+			Tween(pill, { BackgroundColor3 = color }, 0.15)
+			Tween(knob, { Position = pos }, 0.15, Enum.EasingStyle.Back)
+		else
+			pill.BackgroundColor3 = color
+			knob.Position = pos
+		end
+	end
+
+	Hover(row, btn)
+	btn.MouseEnter:Connect(function()
+		IgnoreHovered = rec
+	end)
+	btn.MouseLeave:Connect(function()
+		if IgnoreHovered == rec then
+			IgnoreHovered = nil
+		end
+	end)
+	btn.MouseButton1Click:Connect(function()
+		local list = Config.Ignore.List
+		if list[userId] ~= nil then
+			list[userId] = nil
+			Notify("Unignored " .. rec.Name)
+		else
+			if CountIgnored() >= IGNORE_MAX then
+				Notify("Ignore list is full")
+				return
+			end
+			list[userId] = rec.Name
+			Notify("Ignoring " .. rec.Name)
+		end
+		StickyEntry = nil
+		rec.Render(true)
+		SyncIgnorePage()
+	end)
+
+	IgnoreRows[userId] = rec
+	return rec
+end
+
+local function IgnoreDistance(player)
+	if not player or not Camera then
+		return nil
+	end
+	local entry = PlayerCache[player]
+	local root = entry and entry.RootPart
+	if not root or not root.Parent then
+		return nil
+	end
+	local d = (root.Position - Camera.CFrame.Position).Magnitude
+	if d ~= d then
+		return nil
+	end
+	return d
+end
+
+-- keepOrder refreshes the distance text but leaves rows where they are, so a row never moves under the cursor.
+local function OrderIgnoreRows(keepOrder)
+	local items = {}
+	for id, rec in pairs(IgnoreRows) do
+		local dist = IgnoreDistance(rec.Player)
+		rec.SetDistance(dist)
+		items[#items + 1] = { id = id, name = rec.Name, dist = dist }
+	end
+	if keepOrder then
+		return
+	end
+	table.sort(items, IgnoreOrderLess)
+	for i, item in ipairs(items) do
+		IgnoreRows[item.id].Row.LayoutOrder = i
+	end
+end
+
+-- Rows = everyone in the server plus anyone on the saved list who isn't here right now.
+-- `leaving` is a player whose PlayerRemoving is firing; they still show up in GetPlayers() at that moment.
+SyncIgnorePage = function(leaving)
+	local present, want = {}, {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer and p ~= leaving then
+			present[p.UserId] = p
+			want[p.UserId] = p.Name
+		end
+	end
+	for id, name in pairs(Config.Ignore.List) do
+		if want[id] == nil then
+			want[id] = name
+		end
+	end
+
+	for id, rec in pairs(IgnoreRows) do
+		if want[id] == nil then
+			if IgnoreHovered == rec then
+				IgnoreHovered = nil
+			end
+			rec.Row:Destroy()
+			IgnoreRows[id] = nil
+		end
+	end
+
+	for id, name in pairs(want) do
+		local rec = IgnoreRows[id] or CreateIgnoreRow(id, name)
+		rec.Name = name
+		rec.Player = present[id]
+		rec.SetLabel(rec.Player)
+		rec.Render(false)
+	end
+	OrderIgnoreRows(IgnoreHovered ~= nil)
+	SetIgnoreCount(tostring(CountIgnored()))
+end
+
+-- one registration for all rows; rows come and go, so they can't register themselves
+Theme(function()
+	for _, rec in pairs(IgnoreRows) do
+		rec.Render(false, true)
+	end
+end)
 
 --// Apply helpers
 local function ApplyEspColors()
@@ -1491,7 +2135,8 @@ local Persist = {
 	{ path = { "Aimbot", "Enabled" }, kind = "bool" },
 	{ path = { "Aimbot", "VisibilityCheck" }, kind = "bool" },
 	{ path = { "Aimbot", "ShowFOV" }, kind = "bool" },
-	{ path = { "Aimbot", "AimPart" }, kind = "str", allowed = { "Head", "HumanoidRootPart" } },
+	{ path = { "Aimbot", "PartMode" }, kind = "str", allowed = { "Closest", "Priority" } },
+	{ path = { "Aimbot", "PartSwitchPx" }, kind = "num", min = 0, max = 40 },
 	{ path = { "Aimbot", "SteerMode" }, kind = "str", allowed = { "MouseRel", "CFrame" } },
 	{ path = { "Aimbot", "FOV" }, kind = "num", min = 40, max = 450 },
 	{ path = { "Aimbot", "Smoothness" }, kind = "num", min = 0.05, max = 0.65 },
@@ -1499,7 +2144,12 @@ local Persist = {
 	{ path = { "Aimbot", "MouseScale" }, kind = "num", min = 0.1, max = 4 },
 	{ path = { "Aimbot", "FOVColor" }, kind = "color" },
 	{ path = { "Aimbot", "HoldKey" }, kind = "enum", allowMouse = true },
+	{ path = { "Ignore", "Aimbot" }, kind = "bool" },
+	{ path = { "Ignore", "ESP" }, kind = "bool" },
 }
+for _, def in ipairs(AimPartCatalog) do
+	Persist[#Persist + 1] = { path = { "Aimbot", "Parts", def.key }, kind = "bool" }
+end
 
 local function ColorToArray(c)
 	return { math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5) }
@@ -1540,7 +2190,7 @@ local function DecodeEnum(raw, p)
 end
 
 local function Serialize()
-	local out = { Accent = ColorToArray(UI.Accent) }
+	local out = { Accent = ColorToArray(UI.Accent), IgnoreList = EncodeIgnoreList(Config.Ignore.List) }
 	for _, p in ipairs(Persist) do
 		local v = GetPath(p.path)
 		local key = table.concat(p.path, ".")
@@ -1565,6 +2215,21 @@ local function Deserialize(data)
 		UI.Accent = accent
 		applied += 1
 	end
+	local ignored = ParseIgnoreList(data.IgnoreList)
+	if ignored then
+		table.clear(Config.Ignore.List)
+		for id, name in pairs(ignored) do
+			Config.Ignore.List[id] = name
+		end
+		applied += 1
+	end
+	local legacyKey = LegacyAimPartKey(data)
+	if legacyKey then
+		for _, def in ipairs(AimPartCatalog) do
+			Config.Aimbot.Parts[def.key] = (def.key == legacyKey)
+		end
+		applied += 1
+	end
 	for _, p in ipairs(Persist) do
 		local raw = data[table.concat(p.path, ".")]
 		local value
@@ -1586,13 +2251,16 @@ local function Deserialize(data)
 			applied += 1
 		end
 	end
+	if not AnyAimPartEnabled() then
+		Config.Aimbot.Parts.Head = true
+	end
 	return applied
 end
 
 local Defaults = Serialize()
 
 local function ApplyAll()
-	StatusDot.BackgroundColor3 = Config.Enabled and UI.Good or UI.Muted
+	UpdateStatus()
 	Watermark.Visible = Config.Watermark
 	StickyEntry = nil
 	UpdateKeyHint()
@@ -1641,37 +2309,53 @@ end
 --// Build pages
 local PageAim = CreatePage("Aimbot")
 local PageVis = CreatePage("Visuals")
+local PageIgn = CreatePage("Ignore")
 local PageCol = CreatePage("Colors")
 local PageSet = CreatePage("Settings")
 AddTab("Aimbot", 1)
 AddTab("Visuals", 2)
-AddTab("Colors", 3)
-AddTab("Settings", 4)
+AddTab("Ignore", 3)
+AddTab("Colors", 4)
+AddTab("Settings", 5)
 
 -- Aimbot
 AddSection(PageAim, "Targeting")
 AddToggle(PageAim, "Aimbot", { "Aimbot", "Enabled" })
 AddKeybind(PageAim, "Aim Key (hold)", { "Aimbot", "HoldKey" }, true)
 AddToggle(PageAim, "Aim Wall Check", { "Aimbot", "VisibilityCheck" })
-AddCycle(PageAim, "Aim Bone", { "Aimbot", "AimPart" }, {
-	{ label = "HEAD", value = "Head" },
-	{ label = "ROOT", value = "HumanoidRootPart" },
+AddCycle(PageAim, "Part Mode", { "Aimbot", "PartMode" }, {
+	{ label = "CLOSEST", value = "Closest" },
+	{ label = "PRIORITY", value = "Priority" },
 }, function() StickyEntry = nil end)
 AddCycle(PageAim, "Steer Mode", { "Aimbot", "SteerMode" }, {
 	{ label = "MOUSEREL", value = "MouseRel" },
 	{ label = "CFRAME", value = "CFrame" },
 })
+AddSection(PageAim, "Aim Parts")
+local PartToggleRender = {}
+for _, def in ipairs(AimPartCatalog) do
+	local key = def.key
+	PartToggleRender[key] = AddToggle(PageAim, def.label, { "Aimbot", "Parts", key }, function(v)
+		StickyEntry = nil
+		if not v and not AnyAimPartEnabled() then
+			Config.Aimbot.Parts[key] = true
+			PartToggleRender[key](true)
+			Notify("Keep at least one aim part on")
+		end
+	end)
+end
 AddSection(PageAim, "Tuning")
 AddToggle(PageAim, "Show FOV Ring", { "Aimbot", "ShowFOV" })
 AddSlider(PageAim, "FOV Radius", { "Aimbot", "FOV" }, 40, 450, 1, "px")
 AddSlider(PageAim, "Aim Smoothness", { "Aimbot", "Smoothness" }, 0.05, 0.65, 0.01, "")
 AddSlider(PageAim, "Lead / Pred", { "Aimbot", "Prediction" }, 0, 0.25, 0.01, "s")
 AddSlider(PageAim, "Mouse Scale (uncal.)", { "Aimbot", "MouseScale" }, 0.1, 4, 0.05, "x")
+AddSlider(PageAim, "Part Switch (uncal.)", { "Aimbot", "PartSwitchPx" }, 0, 40, 1, "px")
 
 -- Visuals
 AddSection(PageVis, "ESP")
 AddToggle(PageVis, "Master ESP", { "Enabled" }, function(v)
-	StatusDot.BackgroundColor3 = v and UI.Good or UI.Muted
+	UpdateStatus()
 end)
 AddToggle(PageVis, "2D Box", { "Box", "Enabled" })
 AddToggle(PageVis, "Health Bar", { "HealthBar", "Enabled" })
@@ -1681,6 +2365,43 @@ end)
 AddToggle(PageVis, "ESP Wall Check", { "WallCheck" })
 AddToggle(PageVis, "Team Check", { "TeamCheck" })
 AddSlider(PageVis, "Max Range", { "MaxDistance" }, 100, 5000, 10, "st")
+
+-- Ignore
+AddSection(PageIgn, "Ignore List")
+SetIgnoreCount = AddInfo(PageIgn, "Ignored players")
+AddToggle(PageIgn, "Skip in Aimbot", { "Ignore", "Aimbot" }, function()
+	StickyEntry = nil
+end)
+AddToggle(PageIgn, "Hide from ESP", { "Ignore", "ESP" })
+AddButton(PageIgn, "Clear Ignore List", function()
+	table.clear(Config.Ignore.List)
+	StickyEntry = nil
+	SyncIgnorePage()
+	Notify("Ignore list cleared")
+end, UI.Bad)
+AddSection(PageIgn, "Players")
+IgnorePage = PageIgn
+Refreshers[#Refreshers + 1] = function()
+	SyncIgnorePage()
+end
+SyncIgnorePage()
+UIConns[#UIConns + 1] = Players.PlayerAdded:Connect(function()
+	SyncIgnorePage()
+end)
+UIConns[#UIConns + 1] = Players.PlayerRemoving:Connect(function(leaving)
+	SyncIgnorePage(leaving)
+end)
+local ignoreTickAcc = 0
+UIConns[#UIConns + 1] = RunService.Heartbeat:Connect(function(dt)
+	ignoreTickAcc += dt
+	if ignoreTickAcc < 0.75 then
+		return
+	end
+	ignoreTickAcc = 0
+	if menuOpen and not minimized and CurrentTab == "Ignore" then
+		OrderIgnoreRows(IgnoreHovered ~= nil)
+	end
+end)
 
 -- Colors
 AddSection(PageCol, "Interface")
@@ -1730,14 +2451,10 @@ AddButton(PageSet, "Reset to Defaults", function()
 	Notify("Defaults restored")
 end)
 AddSection(PageSet, "Session")
-AddButton(PageSet, "Unload", function()
-	if typeof(_G.LunyxCombatESP_Cleanup) == "function" then
-		_G.LunyxCombatESP_Cleanup()
-	end
-end, UI.Bad)
+AddButton(PageSet, "Unload", Unload, UI.Bad)
 
 SelectTab("Aimbot")
-Tween(MainScale, { Scale = 1 }, 0.25, Enum.EasingStyle.Back)
+SetMenu(true)
 
 --// Input
 local InputBeganConn = UserInputService.InputBegan:Connect(function(input, processed)
@@ -1778,29 +2495,12 @@ end)
 UIConns[#UIConns + 1] = UserInputService.WindowFocusReleased:Connect(function()
 	WindowFocused = false
 	MouseRemX, MouseRemY = 0, 0
+	draggingWindow = false
+	activeSliderUpdater = nil
 end)
 
---// Cleanup
-_G.LunyxCombatESP_Cleanup = function()
-	RunService:UnbindFromRenderStep("LunyxRender")
-	AddedConn:Disconnect()
-	RemovingConn:Disconnect()
+OnUnload(function()
 	InputBeganConn:Disconnect()
 	InputChangedConn:Disconnect()
 	InputEndedConn:Disconnect()
-	for _, c in ipairs(UIConns) do
-		c:Disconnect()
-	end
-	for p in pairs(PlayerCache) do
-		RemovePlayerTracking(p)
-	end
-	if FOVCircle then
-		pcall(function()
-			FOVCircle:Remove()
-		end)
-	end
-	if ScreenGui then
-		ScreenGui:Destroy()
-	end
-	_G.LunyxCombatESP_Cleanup = nil
-end
+end)
