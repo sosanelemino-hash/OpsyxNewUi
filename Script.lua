@@ -21,6 +21,11 @@ end
 
 local hasMouseRel = (typeof(mousemoverel) == "function")
 
+if not (Drawing and Drawing.new) then
+	warn("[Lunyx] Drawing library not available in this executor; nothing was created")
+	return
+end
+
 --// Configuration
 local Config = {
 	Enabled = true,
@@ -28,7 +33,7 @@ local Config = {
 	WallCheck = false,
 	EspVisInterval = 0.08,
 	MaxDistance = 1200,
-	ESPInterval = 0.016, -- ~60 Hz cap; raise to 0.033 if FPS still drops
+	ESPInterval = 0, -- every frame; a 60 Hz cap makes boxes lag the camera on faster displays
 	ToggleKey = Enum.KeyCode.RightShift,
 
 	Box = {
@@ -72,6 +77,7 @@ local Config = {
 		VisInterval = 0.08,
 		DeadzonePx = 1.0,
 		ShowFOV = true,
+		MouseScale = 1.0, -- UNCALIBRATED: pixels sent per pixel of screen error; depends on in-game sensitivity
 	},
 }
 
@@ -82,6 +88,7 @@ local Adapter = {
 	PlaceId = 863266079, -- [from your link] place id in the game URL; the game may use other places too
 	HealthAttribute = nil, -- UNKNOWN: character attribute holding health, if the game doesn't use Humanoid.Health
 	MaxHealthAttribute = nil, -- UNKNOWN: matching max-health attribute; if nil, the highest seen value is used
+	CustomReadHealth = nil, -- UNKNOWN: function(character, player) -> hp, maxHp
 }
 
 if game.PlaceId ~= Adapter.PlaceId then
@@ -95,40 +102,72 @@ local function ReadHealth(entry)
 		return nil
 	end
 
-	if Adapter.HealthAttribute then
-		local hp = char:GetAttribute(Adapter.HealthAttribute)
-		if typeof(hp) ~= "number" or hp ~= hp then
+	local hp, maxHp
+	if Adapter.CustomReadHealth then
+		local ok, h, m = pcall(Adapter.CustomReadHealth, char, entry.Player)
+		if not ok then
 			return nil
 		end
-		local maxHp = Adapter.MaxHealthAttribute and char:GetAttribute(Adapter.MaxHealthAttribute)
-		if typeof(maxHp) ~= "number" or maxHp <= 0 then
-			entry.PeakHp = math.max(entry.PeakHp or 0, hp)
-			maxHp = math.max(entry.PeakHp, 1)
+		hp, maxHp = h, m
+	elseif Adapter.HealthAttribute then
+		hp = char:GetAttribute(Adapter.HealthAttribute)
+		maxHp = Adapter.MaxHealthAttribute and char:GetAttribute(Adapter.MaxHealthAttribute)
+	else
+		local hum = entry.Humanoid
+		if not hum then
+			return nil
 		end
-		return hp, maxHp
+		return hum.Health, hum.MaxHealth
 	end
 
-	local hum = entry.Humanoid
-	if not hum then
+	if typeof(hp) ~= "number" or hp ~= hp then
 		return nil
 	end
-	return hum.Health, hum.MaxHealth
+	if typeof(maxHp) ~= "number" or maxHp <= 0 then
+		entry.PeakHp = math.max(entry.PeakHp or 0, hp)
+		maxHp = math.max(entry.PeakHp, 1)
+	end
+	return hp, maxHp
 end
 
 -- Run _G.LunyxDumpCharacter("PlayerName") to print a character's attributes and hierarchy
--- to the executor console, to fill in the UNKNOWN values above.
+-- to the executor console, to fill in the UNKNOWN values above. No argument lists players.
 _G.LunyxDumpCharacter = function(playerName)
+	if not playerName then
+		for _, p in ipairs(Players:GetPlayers()) do
+			print("player", p.Name)
+		end
+		return
+	end
 	local p = Players:FindFirstChild(playerName)
 	local char = p and p.Character
 	if not char then
 		warn("[Lunyx] no character found for " .. tostring(playerName))
 		return
 	end
+	print("== character attributes")
 	for k, v in pairs(char:GetAttributes()) do
 		print("attr", k, v)
 	end
+	print("== player attributes")
+	for k, v in pairs(p:GetAttributes()) do
+		print("attr", k, v)
+	end
+	print("== character descendants")
 	for _, d in ipairs(char:GetDescendants()) do
-		print(d.ClassName, d:GetFullName())
+		local extra = ""
+		if d:IsA("ValueBase") then
+			extra = " = " .. tostring(d.Value)
+		elseif d:IsA("Humanoid") then
+			extra = (" Health=%s MaxHealth=%s RigType=%s"):format(tostring(d.Health), tostring(d.MaxHealth), tostring(d.RigType))
+		end
+		print(d.ClassName, d:GetFullName() .. extra)
+	end
+	print("== player value objects")
+	for _, d in ipairs(p:GetDescendants()) do
+		if d:IsA("ValueBase") then
+			print(d.ClassName, d:GetFullName() .. " = " .. tostring(d.Value))
+		end
 	end
 end
 
@@ -137,10 +176,18 @@ local RayParams = RaycastParams.new()
 RayParams.FilterType = Enum.RaycastFilterType.Exclude
 RayParams.IgnoreWater = true
 
+local RayIgnore = {}
+
 -- Steps through invisible / non-collidable parts, capped at 3 hops.
 local function HasLineOfSight(originPos, targetPos, targetCharacter)
-	local ignore = { LocalPlayer.Character, Camera }
-	RayParams.FilterDescendantsInstances = ignore
+	table.clear(RayIgnore)
+	if LocalPlayer.Character then
+		RayIgnore[#RayIgnore + 1] = LocalPlayer.Character
+	end
+	if Camera then
+		RayIgnore[#RayIgnore + 1] = Camera
+	end
+	RayParams.FilterDescendantsInstances = RayIgnore
 	for _ = 1, 3 do
 		local delta = targetPos - originPos
 		if delta.Magnitude <= 0.001 then
@@ -157,12 +204,16 @@ local function HasLineOfSight(originPos, targetPos, targetCharacter)
 		if hit.Transparency < 0.9 and hit.CanCollide then
 			return false
 		end
-		table.insert(ignore, hit)
-		RayParams.FilterDescendantsInstances = ignore
+		RayIgnore[#RayIgnore + 1] = hit
+		RayParams.FilterDescendantsInstances = RayIgnore
 		originPos = result.Position
 	end
 	return false
 end
+
+--// Shared state (declared before any function that touches it)
+local StickyEntry = nil
+local WindowFocused = true
 
 --// Player & Rig Cache
 local PlayerCache = {}
@@ -177,13 +228,12 @@ local function RecomputeRigBounds(entry)
 		return
 	end
 
-	local rootCF = root.CFrame
 	local topOffset = 2.35
 	local bottomOffset = -2.7
 
 	if head and head:IsA("BasePart") then
-		local localHeadY = rootCF:PointToObjectSpace(head.Position).Y + (head.Size.Y * 0.5) + 0.2
-		topOffset = math.clamp(localHeadY, 0.8, 5.0)
+		local headTopY = (head.Position.Y - root.Position.Y) + (head.Size.Y * 0.5) + 0.2
+		topOffset = math.clamp(headTopY, 0.8, 5.0)
 	end
 
 	if hum and hum.RigType == Enum.HumanoidRigType.R15 and hum.HipHeight > 0 then
@@ -192,8 +242,8 @@ local function RecomputeRigBounds(entry)
 		bottomOffset = -2.85
 	end
 
-	entry.TopLocalY = topOffset
-	entry.BottomLocalY = bottomOffset
+	entry.TopOffsetY = topOffset
+	entry.BottomOffsetY = bottomOffset
 end
 
 local function BindCharacter(player, entry, character)
@@ -213,6 +263,7 @@ local function BindCharacter(player, entry, character)
 	entry.LastEspVisTime = 0
 	entry.LastHpRatio = -1
 	entry.LastStuds = -1
+	entry.PeakHp = nil
 
 	if not character then
 		return
@@ -272,8 +323,9 @@ local function CreatePlayerTracking(player)
 		Humanoid = nil,
 		RootPart = nil,
 		Head = nil,
-		TopLocalY = 2.35,
-		BottomLocalY = -2.7,
+		TopOffsetY = 2.35,
+		BottomOffsetY = -2.7,
+		LastRigTime = 0,
 		LastAimVisResult = true,
 		LastAimVisTime = 0,
 		LastEspVisResult = true,
@@ -353,6 +405,10 @@ local function HideESP(data)
 end
 
 local function RemovePlayerTracking(player)
+	if StickyEntry and StickyEntry.Player == player then
+		StickyEntry = nil
+	end
+
 	local entry = PlayerCache[player]
 	if entry then
 		if entry.CharAddedConn then
@@ -377,20 +433,17 @@ local function RemovePlayerTracking(player)
 	end
 end
 
---// Ultra-Fast Vertical Box Projection (2 Viewport Points)
+--// Vertical Box Projection (2 Viewport Points, world-up offsets)
 local function GetBoundingBox(entry)
 	local rootPart = entry.RootPart
 	if not rootPart then
 		return nil
 	end
 
-	local rootCF = rootPart.CFrame
-	local topWorld = rootCF * Vector3.new(0, entry.TopLocalY, 0)
-	local botWorld = rootCF * Vector3.new(0, entry.BottomLocalY, 0)
-
-	local topScreen = Camera:WorldToViewportPoint(topWorld)
-	local botScreen = Camera:WorldToViewportPoint(botWorld)
-	if topScreen.Z <= 0 and botScreen.Z <= 0 then
+	local rootPos = rootPart.Position
+	local topScreen = Camera:WorldToViewportPoint(rootPos + Vector3.new(0, entry.TopOffsetY, 0))
+	local botScreen = Camera:WorldToViewportPoint(rootPos + Vector3.new(0, entry.BottomOffsetY, 0))
+	if topScreen.Z <= 0 or botScreen.Z <= 0 then
 		return nil
 	end
 
@@ -410,7 +463,6 @@ end
 
 --// Visibility & Aimbot Logic
 local AimHolding = false
-local StickyEntry = nil
 local rng = Random.new()
 local lastVpX, lastVpY, lastFov = -1, -1, -1
 local MouseRemX, MouseRemY = 0, 0
@@ -482,6 +534,9 @@ local function EvaluateAimEntry(entry, camPos, camForward, centerX, centerY, max
 	local aimPos = part.Position
 	if Config.Aimbot.Prediction > 0 then
 		aimPos = aimPos + (part.AssemblyLinearVelocity * Config.Aimbot.Prediction)
+	end
+	if aimPos ~= aimPos then
+		return nil
 	end
 
 	local toTarget = aimPos - camPos
@@ -557,8 +612,8 @@ local function ApplyAimSteer(cam, camCF, camPos, aimPos, dx, dy, dt)
 
 	if Config.Aimbot.SteerMode == "MouseRel" and hasMouseRel then
 		-- accumulate fractional movement, emit whole pixels only
-		MouseRemX += dx * alpha
-		MouseRemY += dy * alpha
+		MouseRemX += dx * alpha * Config.Aimbot.MouseScale
+		MouseRemY += dy * alpha * Config.Aimbot.MouseScale
 		local mx = MouseRemX >= 0 and math.floor(MouseRemX) or math.ceil(MouseRemX)
 		local my = MouseRemY >= 0 and math.floor(MouseRemY) or math.ceil(MouseRemY)
 		MouseRemX -= mx
@@ -600,11 +655,13 @@ local function StepAimbot(cam, camCF, camPos, dt, now)
 
 	if not Config.Aimbot.Enabled or not AimHolding then
 		StickyEntry = nil
+		MouseRemX, MouseRemY = 0, 0
 		return
 	end
 
 	local aimPos, dx, dy = GetBestTarget(camPos, camCF.LookVector, centerX, centerY, now)
 	if not aimPos then
+		MouseRemX, MouseRemY = 0, 0
 		return
 	end
 
@@ -614,7 +671,7 @@ end
 --// Render Loop
 local lastESPUpdate = 0
 
-local RenderConn = RunService.RenderStepped:Connect(function(dt)
+local function OnRender(dt)
 	Camera = workspace.CurrentCamera
 	if not Camera then
 		return
@@ -630,7 +687,7 @@ local RenderConn = RunService.RenderStepped:Connect(function(dt)
 	else
 		holdDown = UserInputService:IsMouseButtonPressed(holdKey)
 	end
-	AimHolding = holdDown and not UserInputService:GetFocusedTextBox()
+	AimHolding = holdDown and WindowFocused and not UserInputService:GetFocusedTextBox()
 	if not AimHolding then
 		MouseRemX, MouseRemY = 0, 0
 	end
@@ -660,6 +717,11 @@ local RenderConn = RunService.RenderStepped:Connect(function(dt)
 		if not Config.Enabled or not IsEntryValid(entry, player) then
 			HideESP(data)
 			continue
+		end
+
+		if (now - entry.LastRigTime) >= 0.5 then
+			entry.LastRigTime = now
+			RecomputeRigBounds(entry)
 		end
 
 		local rootPos = entry.RootPart.Position
@@ -768,7 +830,10 @@ local RenderConn = RunService.RenderStepped:Connect(function(dt)
 			data.Distance.Visible = false
 		end
 	end
-end)
+end
+
+pcall(RunService.UnbindFromRenderStep, RunService, "LunyxRender")
+RunService:BindToRenderStep("LunyxRender", Enum.RenderPriority.Camera.Value + 1, OnRender)
 
 for _, p in ipairs(Players:GetPlayers()) do
 	CreatePlayerTracking(p)
@@ -1431,6 +1496,7 @@ local Persist = {
 	{ path = { "Aimbot", "FOV" }, kind = "num", min = 40, max = 450 },
 	{ path = { "Aimbot", "Smoothness" }, kind = "num", min = 0.05, max = 0.65 },
 	{ path = { "Aimbot", "Prediction" }, kind = "num", min = 0, max = 0.25 },
+	{ path = { "Aimbot", "MouseScale" }, kind = "num", min = 0.1, max = 4 },
 	{ path = { "Aimbot", "FOVColor" }, kind = "color" },
 	{ path = { "Aimbot", "HoldKey" }, kind = "enum", allowMouse = true },
 }
@@ -1600,6 +1666,7 @@ AddToggle(PageAim, "Show FOV Ring", { "Aimbot", "ShowFOV" })
 AddSlider(PageAim, "FOV Radius", { "Aimbot", "FOV" }, 40, 450, 1, "px")
 AddSlider(PageAim, "Aim Smoothness", { "Aimbot", "Smoothness" }, 0.05, 0.65, 0.01, "")
 AddSlider(PageAim, "Lead / Pred", { "Aimbot", "Prediction" }, 0, 0.25, 0.01, "s")
+AddSlider(PageAim, "Mouse Scale (uncal.)", { "Aimbot", "MouseScale" }, 0.1, 4, 0.05, "x")
 
 -- Visuals
 AddSection(PageVis, "ESP")
@@ -1705,9 +1772,17 @@ local InputEndedConn = UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
+UIConns[#UIConns + 1] = UserInputService.WindowFocused:Connect(function()
+	WindowFocused = true
+end)
+UIConns[#UIConns + 1] = UserInputService.WindowFocusReleased:Connect(function()
+	WindowFocused = false
+	MouseRemX, MouseRemY = 0, 0
+end)
+
 --// Cleanup
 _G.LunyxCombatESP_Cleanup = function()
-	RenderConn:Disconnect()
+	RunService:UnbindFromRenderStep("LunyxRender")
 	AddedConn:Disconnect()
 	RemovingConn:Disconnect()
 	InputBeganConn:Disconnect()
