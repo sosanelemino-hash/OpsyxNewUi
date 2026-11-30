@@ -1,4 +1,4 @@
---// Services
+--// Services v0.0.2
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -26,7 +26,7 @@ if not (Drawing and Drawing.new) then
 	return
 end
 
-local VERSION = "0.0.1"
+local VERSION = "0.0.2"
 
 --// Lifetime
 -- Everything that needs undoing registers here the moment it exists, so Unload (and the next
@@ -51,30 +51,6 @@ local function Unload()
 	end
 end
 _G.LunyxCombatESP_Cleanup = Unload
-
---// Aim part catalog
--- Standard Roblox R15 and R6 part names (a property of the default rigs, not of any one game).
--- The order is also the Priority-mode order. Each entry lists candidate part names and the first
--- one found on a character is used, so one entry covers both rig types. A custom rig that uses
--- other names simply doesn't resolve, and the aimbot then falls back to HumanoidRootPart.
-local AimPartCatalog = {
-	{ key = "Head", label = "Head", names = { "Head" } },
-	{ key = "Torso", label = "Torso", names = { "UpperTorso", "Torso" } },
-	{ key = "Pelvis", label = "Pelvis (R15)", names = { "LowerTorso" } },
-	{ key = "Root", label = "Root", names = { "HumanoidRootPart" } },
-	{ key = "LeftArm", label = "Left Arm", names = { "LeftUpperArm", "Left Arm" } },
-	{ key = "RightArm", label = "Right Arm", names = { "RightUpperArm", "Right Arm" } },
-	{ key = "LeftLeg", label = "Left Leg", names = { "LeftUpperLeg", "Left Leg" } },
-	{ key = "RightLeg", label = "Right Leg", names = { "RightUpperLeg", "Right Leg" } },
-}
-
-local function DefaultAimParts()
-	local parts = {}
-	for _, def in ipairs(AimPartCatalog) do
-		parts[def.key] = (def.key == "Head" or def.key == "Torso")
-	end
-	return parts
-end
 
 --// Configuration
 local Config = {
@@ -116,9 +92,7 @@ local Config = {
 	Aimbot = {
 		Enabled = true,
 		HoldKey = Enum.UserInputType.MouseButton2,
-		PartMode = "Closest", -- "Closest": enabled part nearest the crosshair wins; "Priority": first enabled part (catalog order) that is in FOV and visible
-		Parts = DefaultAimParts(), -- [partKey] = enabled; keys come from AimPartCatalog
-		PartSwitchPx = 12, -- UNCALIBRATED: Closest mode keeps the current part unless another is this many pixels nearer the crosshair
+		AimPart = "Head", -- see AimPartMap below for the full set
 		SteerMode = hasMouseRel and "MouseRel" or "CFrame",
 		MaxRange = 1200,
 		FOV = 180,
@@ -139,22 +113,14 @@ local Config = {
 	},
 }
 
-local function AnyAimPartEnabled()
-	for _, def in ipairs(AimPartCatalog) do
-		if Config.Aimbot.Parts[def.key] then
-			return true
-		end
-	end
-	return false
-end
-
---// Game Adapter (applies in every place; there is deliberately no PlaceId gate)
--- Every game-specific value lives here. nil = UNKNOWN, and the code falls back to
--- standard Humanoid behaviour. Nothing below has been confirmed against any live game.
+--// Game Adapter
+-- Optional hooks for games that don't expose player health through Humanoid.Health.
+-- nil = use the standard Humanoid path. Fill these in (and use _G.LunyxDumpCharacter to
+-- inspect a live character) when the game stores health somewhere else.
 local Adapter = {
-	HealthAttribute = nil, -- UNKNOWN: character attribute holding health, if the game doesn't use Humanoid.Health
-	MaxHealthAttribute = nil, -- UNKNOWN: matching max-health attribute; if nil, the highest seen value is used
-	CustomReadHealth = nil, -- UNKNOWN: function(character, player) -> hp, maxHp
+	HealthAttribute = nil, -- character attribute holding health, if not Humanoid.Health
+	MaxHealthAttribute = nil, -- matching max-health attribute; if nil, the highest seen value is used
+	CustomReadHealth = nil, -- function(character, player) -> hp, maxHp
 }
 
 -- Returns health, maxHealth, or nil when health can't be read (counts as invalid target).
@@ -337,57 +303,6 @@ local function IsIgnored(player)
 	return Config.Ignore.List[player.UserId] ~= nil
 end
 
---// Aim part selection (pure helpers; no game access)
--- Orders the FOV-passing candidates, best first. Each candidate is { Key, Px } where Px is the
--- squared pixel distance to the crosshair. The array is reordered in place and only the first
--- `count` slots are used. Closest: ascending Px, then the previously used part is kept in front
--- unless another part is more than marginPx nearer. Priority: arrival (catalog) order is kept.
-local function OrderAimCandidates(cands, count, mode, prevKey, marginPx)
-	if count < 2 or mode == "Priority" then
-		return
-	end
-	for i = 2, count do
-		local item = cands[i]
-		local j = i - 1
-		while j >= 1 and cands[j].Px > item.Px do
-			cands[j + 1] = cands[j]
-			j -= 1
-		end
-		cands[j + 1] = item
-	end
-	if prevKey and marginPx > 0 and cands[1].Key ~= prevKey then
-		for j = 2, count do
-			local c = cands[j]
-			if c.Key == prevKey then
-				if math.sqrt(c.Px) - math.sqrt(cands[1].Px) <= marginPx then
-					for k = j, 2, -1 do
-						cands[k] = cands[k - 1]
-					end
-					cands[1] = c
-				end
-				break
-			end
-		end
-	end
-end
-
-local LEGACY_AIMPART_KEYS = { Head = "Head", HumanoidRootPart = "Root" }
-
--- Old configs stored one "Aimbot.AimPart" string. Returns the part key that replaces it, or nil
--- when the file already uses the per-part keys or the legacy value is missing or unknown.
-local function LegacyAimPartKey(data)
-	local legacy = data["Aimbot.AimPart"]
-	if typeof(legacy) ~= "string" then
-		return nil
-	end
-	for _, def in ipairs(AimPartCatalog) do
-		if data["Aimbot.Parts." .. def.key] ~= nil then
-			return nil
-		end
-	end
-	return LEGACY_AIMPART_KEYS[legacy]
-end
-
 --// Player & Rig Cache
 local PlayerCache = {}
 local ESPCache = {}
@@ -430,16 +345,16 @@ local function BindCharacter(player, entry, character)
 	entry.Humanoid = character and character:FindFirstChildOfClass("Humanoid") or nil
 	entry.RootPart = character and character:FindFirstChild("HumanoidRootPart") or nil
 	entry.Head = character and character:FindFirstChild("Head") or nil
-	entry.AimVis = {}
-	entry.PartMap = {}
-	entry.LastPartResolve = -math.huge
-	entry.AimPartKey = nil
-	entry.ValidFrame = -1
+	entry.LastAimVisResult = true
+	entry.LastAimVisTime = 0
 	entry.LastEspVisResult = true
 	entry.LastEspVisTime = 0
 	entry.LastHpRatio = -1
 	entry.LastStuds = -1
 	entry.PeakHp = nil
+	-- aim-part cache is tied to the current character; drop it on every rebind
+	entry.CurrentAimPartName = nil
+	entry.CurrentAimPart = nil
 
 	if not character then
 		return
@@ -505,12 +420,8 @@ local function CreatePlayerTracking(player)
 		TopOffsetY = 2.35,
 		BottomOffsetY = -2.7,
 		LastRigTime = 0,
-		AimVis = {}, -- [partKey] = { Result, Time }
-		PartMap = {}, -- [partKey] = BasePart or false
-		LastPartResolve = -math.huge,
-		AimPartKey = nil,
-		ValidFrame = -1,
-		ValidResult = false,
+		LastAimVisResult = true,
+		LastAimVisTime = 0,
 		LastEspVisResult = true,
 		LastEspVisTime = 0,
 		LastHpRatio = -1,
@@ -520,6 +431,8 @@ local function CreatePlayerTracking(player)
 		LastW = -1,
 		LastH = -1,
 		LastFillH = -1,
+		CurrentAimPartName = nil,
+		CurrentAimPart = nil,
 		CharConns = {},
 		CharAddedConn = nil,
 	}
@@ -644,29 +557,70 @@ local function GetBoundingBox(entry)
 	return math.floor(x), math.floor(minY), math.floor(w), math.floor(h)
 end
 
+--// Aim bone resolution
+-- Each entry maps a logical bone to the part names it can appear under, in priority order.
+-- First matching part present on the character wins. R6 rigs fall through to the closest
+-- equivalent (e.g. LeftHand -> "Left Arm"), so every option is usable on both rig types.
+local AimPartMap = {
+	Head           = { "Head" },
+	UpperTorso     = { "UpperTorso", "Torso" },
+	LowerTorso     = { "LowerTorso", "Torso" },
+	HumanoidRootPart = { "HumanoidRootPart" },
+	LeftHand       = { "LeftHand", "Left Arm", "LeftArm" },
+	RightHand      = { "RightHand", "Right Arm", "RightArm" },
+	LeftFoot       = { "LeftFoot", "Left Leg", "LeftLeg" },
+	RightFoot      = { "RightFoot", "Right Leg", "RightLeg" },
+}
+
+local function ResolveAimPart(entry, name)
+	local char = entry.Character
+	if not char then
+		return nil
+	end
+	local names = AimPartMap[name]
+	if not names then
+		return nil
+	end
+	for _, partName in ipairs(names) do
+		local part = char:FindFirstChild(partName)
+		if part and part:IsA("BasePart") then
+			return part
+		end
+	end
+	return nil
+end
+
+-- Cached between frames; invalidated by the name changing, by the part being removed, or
+-- by BindCharacter on a respawn. Falls back to the root part when nothing matches.
+local function GetAimPart(entry)
+	local name = Config.Aimbot.AimPart
+	if entry.CurrentAimPartName == name and entry.CurrentAimPart and entry.CurrentAimPart.Parent then
+		return entry.CurrentAimPart
+	end
+	entry.CurrentAimPartName = name
+	entry.CurrentAimPart = ResolveAimPart(entry, name) or entry.RootPart
+	return entry.CurrentAimPart
+end
+
 --// Visibility & Aimbot Logic
 local AimHolding = false
 local rng = Random.new()
 local lastVpX, lastVpY, lastFov = -1, -1, -1
 local MouseRemX, MouseRemY = 0, 0
 
-local function IsAimVisible(entry, key, originPos, targetPos, now)
+local function IsAimVisible(entry, originPos, targetPos, now)
 	if not Config.Aimbot.VisibilityCheck then
 		return true
 	end
 
-	local cache = entry.AimVis[key]
-	if not cache then
-		cache = { Result = true, Time = -math.huge }
-		entry.AimVis[key] = cache
+	if (now - entry.LastAimVisTime) < Config.Aimbot.VisInterval then
+		return entry.LastAimVisResult
 	end
-	if (now - cache.Time) < Config.Aimbot.VisInterval then
-		return cache.Result
-	end
-	cache.Time = now
+	entry.LastAimVisTime = now
 
-	cache.Result = HasLineOfSight(originPos, targetPos, entry.Character)
-	return cache.Result
+	local visible = HasLineOfSight(originPos, targetPos, entry.Character)
+	entry.LastAimVisResult = visible
+	return visible
 end
 
 local function IsEspVisible(entry, originPos, targetPos, now)
@@ -684,9 +638,7 @@ local function IsEspVisible(entry, originPos, targetPos, now)
 	return visible
 end
 
-local FrameId = 0 -- bumped once per render step so the aimbot and ESP share one validity check per player per frame
-
-local function ComputeEntryValid(entry, player)
+local function IsEntryValid(entry, player)
 	if not entry.Character or not entry.Character.Parent then
 		return false
 	end
@@ -704,88 +656,6 @@ local function ComputeEntryValid(entry, player)
 	return true
 end
 
-local function IsEntryValid(entry, player)
-	if entry.ValidFrame == FrameId then
-		return entry.ValidResult
-	end
-	local valid = ComputeEntryValid(entry, player)
-	entry.ValidFrame, entry.ValidResult = FrameId, valid
-	return valid
-end
-
-local PART_RESOLVE_INTERVAL = 0.25
-
--- Resolves every catalog part on the character into entry.PartMap, refreshed a few times a second
--- instead of calling FindFirstChild for every part every frame.
-local function ResolveAimParts(entry, now)
-	local map = entry.PartMap
-	if (now - entry.LastPartResolve) < PART_RESOLVE_INTERVAL then
-		return map
-	end
-	entry.LastPartResolve = now
-	local char = entry.Character
-	for _, def in ipairs(AimPartCatalog) do
-		local found = false
-		for _, name in ipairs(def.names) do
-			local p = char:FindFirstChild(name)
-			if p and p:IsA("BasePart") then
-				found = p
-				break
-			end
-		end
-		map[def.key] = found
-	end
-	return map
-end
-
-local AimCands = {} -- scratch array reused every call; slots are { Key, Part, Pos, Dx, Dy, Px }
-
--- Appends the part to AimCands when it is in range, in front of the camera and inside the FOV
--- ring. Returns the new candidate count.
-local function ProbeAimPart(key, part, camPos, camForward, centerX, centerY, maxFovSq, maxRangeSq, count)
-	local aimPos = part.Position
-	local prediction = Config.Aimbot.Prediction
-	if prediction > 0 then
-		aimPos = aimPos + (part.AssemblyLinearVelocity * prediction)
-	end
-	if aimPos ~= aimPos then
-		return count
-	end
-
-	local toTarget = aimPos - camPos
-	local distSq = toTarget.X * toTarget.X + toTarget.Y * toTarget.Y + toTarget.Z * toTarget.Z
-	if distSq > maxRangeSq or distSq < 0.0001 then
-		return count
-	end
-
-	local invDist = 1 / math.sqrt(distSq)
-	if (toTarget * invDist):Dot(camForward) <= 0.05 then
-		return count
-	end
-
-	local screenPos = Camera:WorldToViewportPoint(aimPos)
-	if screenPos.Z <= 0 then
-		return count
-	end
-
-	local dx = screenPos.X - centerX
-	local dy = screenPos.Y - centerY
-	local pxDistSq = dx * dx + dy * dy
-	if pxDistSq >= maxFovSq then
-		return count
-	end
-
-	count += 1
-	local c = AimCands[count]
-	if not c then
-		c = {}
-		AimCands[count] = c
-	end
-	c.Key, c.Part, c.Pos, c.Dx, c.Dy, c.Px = key, part, aimPos, dx, dy, pxDistSq
-	return count
-end
-
--- Returns aimPos, dx, dy, pxDistSq of the chosen part, or nil when nothing is targetable.
 local function EvaluateAimEntry(entry, camPos, camForward, centerX, centerY, maxFovSq, maxRangeSq, now)
 	if Config.Ignore.Aimbot and IsIgnored(entry.Player) then
 		return nil
@@ -794,44 +664,47 @@ local function EvaluateAimEntry(entry, camPos, camForward, centerX, centerY, max
 		return nil
 	end
 
-	-- cheap reject before any per-part work; a character is only a few studs across
-	local root = entry.RootPart
-	if (root.Position - camPos).Magnitude > Config.Aimbot.MaxRange + 12 then
+	local part = GetAimPart(entry)
+	if not part then
 		return nil
 	end
 
-	local parts = ResolveAimParts(entry, now)
-	local enabled = Config.Aimbot.Parts
-	local resolved, count = 0, 0
-	for _, def in ipairs(AimPartCatalog) do
-		if enabled[def.key] then
-			local part = parts[def.key]
-			if part and part.Parent then
-				resolved += 1
-				count = ProbeAimPart(def.key, part, camPos, camForward, centerX, centerY, maxFovSq, maxRangeSq, count)
-			end
-		end
+	local aimPos = part.Position
+	if Config.Aimbot.Prediction > 0 then
+		aimPos = aimPos + (part.AssemblyLinearVelocity * Config.Aimbot.Prediction)
 	end
-	if resolved == 0 then
-		-- none of the enabled parts exist on this rig: fall back to the root part
-		count = ProbeAimPart("Root", root, camPos, camForward, centerX, centerY, maxFovSq, maxRangeSq, count)
-	end
-	if count == 0 then
-		entry.AimPartKey = nil
+	if aimPos ~= aimPos then
 		return nil
 	end
 
-	OrderAimCandidates(AimCands, count, Config.Aimbot.PartMode, entry.AimPartKey, Config.Aimbot.PartSwitchPx)
-	for i = 1, count do
-		local c = AimCands[i]
-		-- line of sight is checked to where the part is now, not the predicted point
-		if IsAimVisible(entry, c.Key, camPos, c.Part.Position, now) then
-			entry.AimPartKey = c.Key
-			return c.Pos, c.Dx, c.Dy, c.Px
-		end
+	local toTarget = aimPos - camPos
+	local distSq = toTarget.X * toTarget.X + toTarget.Y * toTarget.Y + toTarget.Z * toTarget.Z
+	if distSq > maxRangeSq or distSq < 0.0001 then
+		return nil
 	end
-	entry.AimPartKey = nil
-	return nil
+
+	local invDist = 1 / math.sqrt(distSq)
+	if (toTarget * invDist):Dot(camForward) <= 0.05 then
+		return nil
+	end
+
+	local screenPos = Camera:WorldToViewportPoint(aimPos)
+	if screenPos.Z <= 0 then
+		return nil
+	end
+
+	local dx = screenPos.X - centerX
+	local dy = screenPos.Y - centerY
+	local pxDistSq = dx * dx + dy * dy
+	if pxDistSq >= maxFovSq then
+		return nil
+	end
+
+	if not IsAimVisible(entry, camPos, aimPos, now) then
+		return nil
+	end
+
+	return aimPos, dx, dy, pxDistSq
 end
 
 local function GetBestTarget(camPos, camForward, centerX, centerY, now)
@@ -944,7 +817,6 @@ local function OnRender(dt)
 	end
 
 	local now = os.clock()
-	FrameId += 1
 
 	-- polled, so it works even when the game consumes the click, and can't get stuck on focus loss
 	local holdKey = Config.Aimbot.HoldKey
@@ -1180,6 +1052,20 @@ local CurrentTab = nil
 local activeSliderUpdater = nil
 local draggingWindow = false
 local dragStart, startPos
+
+--// Popup state for AddSelect. Declared before SetMenu / MinimizeBtn / SelectTab so they can
+-- close an open dropdown when the menu hides, minimises, or changes tab.
+local ActivePopupClose = nil
+local ActivePopupRects = nil
+local function CloseAnyPopup()
+	if ActivePopupClose then
+		local fn = ActivePopupClose
+		ActivePopupClose = nil
+		ActivePopupRects = nil
+		pcall(fn)
+	end
+end
+OnUnload(CloseAnyPopup)
 
 local function Tween(obj, props, t, style, dir)
 	local tw = TweenService:Create(obj, TweenInfo.new(t or 0.15, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props)
@@ -1481,6 +1367,7 @@ end)
 
 --// Window behaviour
 local function SetMenu(open)
+	CloseAnyPopup()
 	menuOpen = open
 	if open then
 		Main.Visible = true
@@ -1501,6 +1388,7 @@ MinimizeBtn.MouseButton1Click:Connect(function()
 	if minBusy then
 		return
 	end
+	CloseAnyPopup()
 	minBusy = true
 	minimized = not minimized
 	MinimizeBtn.Text = minimized and "+" or "-"
@@ -1521,6 +1409,7 @@ end)
 
 Header.InputBegan:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		CloseAnyPopup()
 		draggingWindow = true
 		dragStart = input.Position
 		startPos = Main.Position
@@ -1568,6 +1457,7 @@ local function AddTab(name, idx)
 end
 
 SelectTab = function(name)
+	CloseAnyPopup()
 	CurrentTab = name
 	for n, page in pairs(Pages) do
 		page.Visible = (n == name)
@@ -1660,7 +1550,6 @@ local function AddToggle(page, labelText, path, onChange)
 		Render(true)
 		if onChange then onChange(v) end
 	end)
-	return Render
 end
 
 local function AddSlider(page, labelText, path, minVal, maxVal, step, suffix, onChange)
@@ -1759,6 +1648,168 @@ local function AddCycle(page, labelText, path, options, onChange)
 		if onChange then onChange(nextOpt.value) end
 	end)
 end
+
+--// Selectable list (click to open, click an option to pick)
+local function AddSelect(page, labelText, path, options, onChange)
+	local row = NewRow(page, 34)
+	local btn = Make("TextButton", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "", Parent = row })
+	RowLabel(row, labelText, 0.5)
+	local tag = Make("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(0, 22),
+		AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = UI.BgHover, Font = FB, TextSize = 11, Parent = row,
+	})
+	Round(tag, 6)
+	Make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 8), Parent = tag })
+	Theme(function() tag.TextColor3 = UI.Accent end)
+
+	local function Render()
+		local cur = GetPath(path)
+		for _, o in ipairs(options) do
+			if o.value == cur then
+				tag.Text = o.label .. "   ▾"
+				return
+			end
+		end
+		tag.Text = options[1].label .. "   ▾"
+	end
+	Render()
+	Refreshers[#Refreshers + 1] = Render
+	Hover(row, btn)
+
+	local popup = nil
+
+	local function ClosePopup()
+		if popup then
+			popup:Destroy()
+			popup = nil
+		end
+		if ActivePopupClose == ClosePopup then
+			ActivePopupClose = nil
+			ActivePopupRects = nil
+		end
+	end
+
+	local function OpenPopup()
+		CloseAnyPopup() -- only one open across the whole UI
+
+		local rowPos = row.AbsolutePosition
+		local rowSize = row.AbsoluteSize
+		local popW = math.max(rowSize.X - 28, 180)
+		local itemH = 26
+		local popH = math.min(#options * itemH + 8, 300)
+
+		local viewW = (Camera and Camera.ViewportSize.X) or 1920
+		local viewH = (Camera and Camera.ViewportSize.Y) or 1080
+
+		-- flip above the row if there isn't room below; clamp to the screen edge
+		local belowY = rowPos.Y + rowSize.Y + 2
+		local aboveY = rowPos.Y - popH - 2
+		local y = belowY
+		if belowY + popH > viewH - 8 then
+			y = math.max(8, aboveY)
+		end
+		local x = rowPos.X + 14
+		if x + popW > viewW - 8 then
+			x = math.max(8, viewW - 8 - popW)
+		end
+
+		popup = Make("Frame", {
+			Position = UDim2.fromOffset(x, y),
+			Size = UDim2.fromOffset(popW, popH),
+			BackgroundColor3 = UI.BgCard,
+			BorderSizePixel = 0,
+			ZIndex = 50,
+			Parent = ScreenGui,
+		})
+		Round(popup, 8)
+		Stroke(popup, UI.Border, 1)
+
+		local list = Make("ScrollingFrame", {
+			Size = UDim2.new(1, 0, 1, 0),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ScrollBarThickness = 2,
+			CanvasSize = UDim2.new(),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			ScrollingDirection = Enum.ScrollingDirection.Y,
+			ZIndex = 51,
+			Parent = popup,
+		})
+		Theme(function() list.ScrollBarImageColor3 = UI.Accent end)
+		Make("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), Parent = list })
+		Make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = list })
+
+		local cur = GetPath(path)
+		for i, o in ipairs(options) do
+			local active = (o.value == cur)
+			local opt = Make("TextButton", {
+				LayoutOrder = i,
+				Size = UDim2.new(1, 0, 0, itemH),
+				BackgroundColor3 = active and UI.Accent or UI.BgHover,
+				BackgroundTransparency = active and 0.72 or 1,
+				AutoButtonColor = false,
+				Font = active and FB or FM,
+				Text = "  " .. o.label,
+				TextColor3 = active and UI.Accent or UI.Text,
+				TextSize = 12,
+				TextXAlignment = LEFT,
+				ZIndex = 52,
+				Parent = list,
+			})
+			Round(opt, 6)
+			opt.MouseEnter:Connect(function()
+				if not active then
+					Tween(opt, { BackgroundTransparency = 0.55 }, 0.1)
+				end
+			end)
+			opt.MouseLeave:Connect(function()
+				if not active then
+					Tween(opt, { BackgroundTransparency = 1 }, 0.1)
+				end
+			end)
+			opt.MouseButton1Click:Connect(function()
+				SetPath(path, o.value)
+				CloseAnyPopup()
+				Render()
+				if onChange then
+					onChange(o.value)
+				end
+			end)
+		end
+
+		ActivePopupClose = ClosePopup
+		ActivePopupRects = {
+			{ Pos = popup.AbsolutePosition, Size = popup.AbsoluteSize },
+			{ Pos = tag.AbsolutePosition, Size = tag.AbsoluteSize },
+		}
+	end
+
+	btn.MouseButton1Click:Connect(function()
+		if popup then
+			CloseAnyPopup()
+		else
+			OpenPopup()
+		end
+	end)
+end
+
+-- A single global listener closes whatever popup is open when the click lands outside both
+-- the popup and the tag that owns it. Registered on UIConns so Unload disconnects it.
+UIConns[#UIConns + 1] = UserInputService.InputBegan:Connect(function(input)
+	if not ActivePopupClose then
+		return
+	end
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+	local mp = input.Position
+	for _, r in ipairs(ActivePopupRects) do
+		if mp.X >= r.Pos.X and mp.X <= r.Pos.X + r.Size.X and mp.Y >= r.Pos.Y and mp.Y <= r.Pos.Y + r.Size.Y then
+			return
+		end
+	end
+	CloseAnyPopup()
+end)
 
 local function AddKeybind(page, labelText, path, allowMouse, onChange)
 	local row = NewRow(page, 34)
@@ -2113,7 +2164,7 @@ local function ApplyEspColors()
 end
 
 --// Persistence
-local CONFIG_FILE = "Lunyxv0.0.1_config.json"
+local CONFIG_FILE = "Lunyxv0.0.2_config.json"
 local canFile = typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
 
 local Persist = {
@@ -2135,8 +2186,10 @@ local Persist = {
 	{ path = { "Aimbot", "Enabled" }, kind = "bool" },
 	{ path = { "Aimbot", "VisibilityCheck" }, kind = "bool" },
 	{ path = { "Aimbot", "ShowFOV" }, kind = "bool" },
-	{ path = { "Aimbot", "PartMode" }, kind = "str", allowed = { "Closest", "Priority" } },
-	{ path = { "Aimbot", "PartSwitchPx" }, kind = "num", min = 0, max = 40 },
+	{ path = { "Aimbot", "AimPart" }, kind = "str", allowed = {
+		"Head", "UpperTorso", "LowerTorso", "HumanoidRootPart",
+		"LeftHand", "RightHand", "LeftFoot", "RightFoot",
+	} },
 	{ path = { "Aimbot", "SteerMode" }, kind = "str", allowed = { "MouseRel", "CFrame" } },
 	{ path = { "Aimbot", "FOV" }, kind = "num", min = 40, max = 450 },
 	{ path = { "Aimbot", "Smoothness" }, kind = "num", min = 0.05, max = 0.65 },
@@ -2147,9 +2200,6 @@ local Persist = {
 	{ path = { "Ignore", "Aimbot" }, kind = "bool" },
 	{ path = { "Ignore", "ESP" }, kind = "bool" },
 }
-for _, def in ipairs(AimPartCatalog) do
-	Persist[#Persist + 1] = { path = { "Aimbot", "Parts", def.key }, kind = "bool" }
-end
 
 local function ColorToArray(c)
 	return { math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5) }
@@ -2223,13 +2273,6 @@ local function Deserialize(data)
 		end
 		applied += 1
 	end
-	local legacyKey = LegacyAimPartKey(data)
-	if legacyKey then
-		for _, def in ipairs(AimPartCatalog) do
-			Config.Aimbot.Parts[def.key] = (def.key == legacyKey)
-		end
-		applied += 1
-	end
 	for _, p in ipairs(Persist) do
 		local raw = data[table.concat(p.path, ".")]
 		local value
@@ -2250,9 +2293,6 @@ local function Deserialize(data)
 			SetPath(p.path, value)
 			applied += 1
 		end
-	end
-	if not AnyAimPartEnabled() then
-		Config.Aimbot.Parts.Head = true
 	end
 	return applied
 end
@@ -2323,34 +2363,26 @@ AddSection(PageAim, "Targeting")
 AddToggle(PageAim, "Aimbot", { "Aimbot", "Enabled" })
 AddKeybind(PageAim, "Aim Key (hold)", { "Aimbot", "HoldKey" }, true)
 AddToggle(PageAim, "Aim Wall Check", { "Aimbot", "VisibilityCheck" })
-AddCycle(PageAim, "Part Mode", { "Aimbot", "PartMode" }, {
-	{ label = "CLOSEST", value = "Closest" },
-	{ label = "PRIORITY", value = "Priority" },
+AddSelect(PageAim, "Aim Bone", { "Aimbot", "AimPart" }, {
+	{ label = "Head",        value = "Head" },
+	{ label = "Upper Torso", value = "UpperTorso" },
+	{ label = "Lower Torso", value = "LowerTorso" },
+	{ label = "Root",        value = "HumanoidRootPart" },
+	{ label = "Left Hand",   value = "LeftHand" },
+	{ label = "Right Hand",  value = "RightHand" },
+	{ label = "Left Foot",   value = "LeftFoot" },
+	{ label = "Right Foot",  value = "RightFoot" },
 }, function() StickyEntry = nil end)
 AddCycle(PageAim, "Steer Mode", { "Aimbot", "SteerMode" }, {
 	{ label = "MOUSEREL", value = "MouseRel" },
 	{ label = "CFRAME", value = "CFrame" },
 })
-AddSection(PageAim, "Aim Parts")
-local PartToggleRender = {}
-for _, def in ipairs(AimPartCatalog) do
-	local key = def.key
-	PartToggleRender[key] = AddToggle(PageAim, def.label, { "Aimbot", "Parts", key }, function(v)
-		StickyEntry = nil
-		if not v and not AnyAimPartEnabled() then
-			Config.Aimbot.Parts[key] = true
-			PartToggleRender[key](true)
-			Notify("Keep at least one aim part on")
-		end
-	end)
-end
 AddSection(PageAim, "Tuning")
 AddToggle(PageAim, "Show FOV Ring", { "Aimbot", "ShowFOV" })
 AddSlider(PageAim, "FOV Radius", { "Aimbot", "FOV" }, 40, 450, 1, "px")
 AddSlider(PageAim, "Aim Smoothness", { "Aimbot", "Smoothness" }, 0.05, 0.65, 0.01, "")
 AddSlider(PageAim, "Lead / Pred", { "Aimbot", "Prediction" }, 0, 0.25, 0.01, "s")
 AddSlider(PageAim, "Mouse Scale (uncal.)", { "Aimbot", "MouseScale" }, 0.1, 4, 0.05, "x")
-AddSlider(PageAim, "Part Switch (uncal.)", { "Aimbot", "PartSwitchPx" }, 0, 40, 1, "px")
 
 -- Visuals
 AddSection(PageVis, "ESP")
@@ -2497,6 +2529,7 @@ UIConns[#UIConns + 1] = UserInputService.WindowFocusReleased:Connect(function()
 	MouseRemX, MouseRemY = 0, 0
 	draggingWindow = false
 	activeSliderUpdater = nil
+	CloseAnyPopup()
 end)
 
 OnUnload(function()
