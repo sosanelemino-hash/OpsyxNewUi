@@ -1,4 +1,4 @@
---// Lunyx v0.0.7
+--// Lunyx v0.0.8
 -- 0.0.3: cache and lifetime fixes, skeleton + tracer ESP, header drag fix, stable config filename.
 -- 0.0.4: angular aim steering, max-turn-speed cap, smoothed velocity prediction, projectile
 --        lead solver, Auto aim bone, target priority modes, switch hysteresis, hold/toggle,
@@ -7,11 +7,18 @@
 --        viewport and stay above game GUI; ESP path tolerates unreadable humanoid health so
 --        custom-rig players still render; box outline thickness tracks inner box so thick boxes
 --        keep their border.
--- 0.0.7: _G.LunyxEspWhy() prints per player why the ESP is or is not drawn, plus the game streaming
---        settings. No behavior change otherwise.
 -- 0.0.6: ESP no longer culls players whose projected box is under 4 px tall (that hidden everyone
 --        past a distance set by viewport height and FOV, ignoring the Max Range slider); only the
 --        slider now limits distance. Box width floor lowered so tiny far boxes keep their shape.
+-- 0.0.7: _G.LunyxEspWhy() prints per player why the ESP is or is not drawn, plus the game streaming
+--        settings. Watermark moved below the Roblox top bar.
+-- 0.0.8: Hardening. One failing player no longer stops the ESP pass for everyone (per-player pcall,
+--        drawings hidden on error); player tracking is created transactionally (a failed Drawing
+--        leaves nothing half-registered); rig parts are class-checked; non-finite or absurd screen
+--        coordinates and velocities are rejected; raycasts reject non-finite input; toggle-aim
+--        ignores keys typed into a text box; menu close drops drag and slider state; config files
+--        are size-capped on read and verified by readback on save; re-execution runs the old
+--        cleanup before destroying the old GUI; the debug dump helper is type- and size-bounded.
 
 --// Services
 local Players = game:GetService("Players")
@@ -26,14 +33,20 @@ local Camera = workspace.CurrentCamera
 
 --// Clean Re-Execution
 local UIParent = (gethui and gethui()) or CoreGui
-local OldGui = UIParent:FindFirstChild("LunyxESP_UI")
-if OldGui then
-	OldGui:Destroy()
-end
-
 if typeof(_G.LunyxCombatESP_Cleanup) == "function" then
 	pcall(_G.LunyxCombatESP_Cleanup)
 	_G.LunyxCombatESP_Cleanup = nil
+end
+
+for _, parent in ipairs({ UIParent, CoreGui }) do
+	local ok, old = pcall(function()
+		return parent:FindFirstChild("LunyxESP_UI")
+	end)
+	if ok and old then
+		pcall(function()
+			old:Destroy()
+		end)
+	end
 end
 
 local hasMouseRel = (typeof(mousemoverel) == "function")
@@ -43,7 +56,7 @@ if not (Drawing and Drawing.new) then
 	return
 end
 
-local VERSION = "0.0.7"
+local VERSION = "0.0.8"
 
 --// Lifetime
 local Cleanups = {}
@@ -193,6 +206,10 @@ _G.LunyxDumpCharacter = function(playerName)
 		end
 		return
 	end
+	if typeof(playerName) ~= "string" then
+		warn("[Lunyx] LunyxDumpCharacter expects a player name string")
+		return
+	end
 	local p = Players:FindFirstChild(playerName)
 	local char = p and p:IsA("Player") and p.Character
 	if not char then
@@ -208,7 +225,12 @@ _G.LunyxDumpCharacter = function(playerName)
 		print("attr", k, v)
 	end
 	print("== character descendants")
-	for _, d in ipairs(char:GetDescendants()) do
+	local DUMP_MAX = 1500
+	for i, d in ipairs(char:GetDescendants()) do
+		if i > DUMP_MAX then
+			print("... truncated at " .. DUMP_MAX .. " descendants")
+			break
+		end
 		local extra = ""
 		if d:IsA("ValueBase") then
 			extra = " = " .. tostring(d.Value)
@@ -218,7 +240,11 @@ _G.LunyxDumpCharacter = function(playerName)
 		print(d.ClassName, d:GetFullName() .. extra)
 	end
 	print("== player value objects")
-	for _, d in ipairs(p:GetDescendants()) do
+	for i, d in ipairs(p:GetDescendants()) do
+		if i > DUMP_MAX then
+			print("... truncated at " .. DUMP_MAX .. " descendants")
+			break
+		end
 		if d:IsA("ValueBase") then
 			print(d.ClassName, d:GetFullName() .. " = " .. tostring(d.Value))
 		end
@@ -251,7 +277,11 @@ local function HasLineOfSight(originPos, targetPos, targetCharacter)
 	RayParams.FilterDescendantsInstances = RayIgnore
 	for _ = 1, 3 do
 		local delta = targetPos - originPos
-		if delta.Magnitude <= 0.001 then
+		local mag = delta.Magnitude
+		if mag ~= mag or mag == math.huge then
+			return false
+		end
+		if mag <= 0.001 then
 			return true
 		end
 		local result = workspace:Raycast(originPos, delta, RayParams)
@@ -402,6 +432,14 @@ local function RecomputeRigBounds(entry)
 	end
 end
 
+local function FindPartChild(character, name)
+	local child = character and character:FindFirstChild(name)
+	if child and child:IsA("BasePart") then
+		return child
+	end
+	return nil
+end
+
 local function BindCharacter(player, entry, character)
 	if entry.CharConns then
 		for _, conn in ipairs(entry.CharConns) do
@@ -412,8 +450,8 @@ local function BindCharacter(player, entry, character)
 	entry.Character = character
 	entry.Humanoid = character and character:FindFirstChildOfClass("Humanoid") or nil
 	entry.RigType = entry.Humanoid and entry.Humanoid.RigType or nil
-	entry.RootPart = character and character:FindFirstChild("HumanoidRootPart") or nil
-	entry.Head = character and character:FindFirstChild("Head") or nil
+	entry.RootPart = FindPartChild(character, "HumanoidRootPart")
+	entry.Head = FindPartChild(character, "Head")
 	entry.LastAimVisResult = true
 	entry.LastAimVisTime = 0
 	entry.LastEspVisResult = true
@@ -457,9 +495,9 @@ local function BindCharacter(player, entry, character)
 			entry.Humanoid = character:FindFirstChildOfClass("Humanoid")
 			entry.RigType = entry.Humanoid and entry.Humanoid.RigType or nil
 		elseif child == entry.RootPart then
-			entry.RootPart = character:FindFirstChild("HumanoidRootPart")
+			entry.RootPart = FindPartChild(character, "HumanoidRootPart")
 		elseif child == entry.Head then
-			entry.Head = character:FindFirstChild("Head")
+			entry.Head = FindPartChild(character, "Head")
 		end
 		if BONE_NAMES[child.Name] and child:IsA("BasePart") then
 			RecomputeRigBounds(entry)
@@ -481,10 +519,91 @@ end)
 
 local function NewDrawing(class, props)
 	local obj = Drawing.new(class)
-	for k, v in pairs(props) do
-		obj[k] = v
+	local ok, err = pcall(function()
+		for k, v in pairs(props) do
+			obj[k] = v
+		end
+	end)
+	if not ok then
+		pcall(function()
+			obj:Remove()
+		end)
+		error(err, 0)
 	end
 	return obj
+end
+
+local function BuildEspDrawings(player)
+	local made = {}
+	local function mk(class, props)
+		local d = NewDrawing(class, props)
+		made[#made + 1] = d
+		return d
+	end
+	local ok, data = pcall(function()
+		return {
+			BoxOutline = mk("Square", {
+				Thickness = 3,
+				Filled = false,
+				Color = Config.Box.OutlineColor,
+				Visible = false,
+			}),
+			Box = mk("Square", {
+				Thickness = Config.Box.Thickness,
+				Filled = false,
+				Color = Config.Box.Color,
+				Visible = false,
+			}),
+			HealthOutline = mk("Square", {
+				Thickness = 1,
+				Filled = true,
+				Color = Config.HealthBar.BackgroundColor,
+				Visible = false,
+			}),
+			HealthFill = mk("Square", {
+				Thickness = 1,
+				Filled = true,
+				Color = Config.HealthBar.HighColor,
+				Visible = false,
+			}),
+			Name = mk("Text", {
+				Center = true,
+				Outline = true,
+				OutlineColor = Color3.fromRGB(8, 10, 14),
+				Font = Drawing.Fonts.Plex,
+				Size = Config.Name.Size,
+				Color = Config.Name.Color,
+				Text = Config.Name.UseDisplayName and player.DisplayName or player.Name,
+				Visible = false,
+			}),
+			Distance = mk("Text", {
+				Center = true,
+				Outline = true,
+				OutlineColor = Color3.fromRGB(8, 10, 14),
+				Font = Drawing.Fonts.Plex,
+				Size = Config.Distance.Size,
+				Color = Config.Distance.Color,
+				Visible = false,
+			}),
+			Tracer = mk("Line", {
+				Thickness = Config.Tracer.Thickness,
+				Color = Config.Tracer.Color,
+				Transparency = 0.2,
+				Visible = false,
+			}),
+			Bones = {},
+		}
+	end)
+	if not ok then
+		for _, d in ipairs(made) do
+			pcall(function()
+				d:Remove()
+			end)
+		end
+		warn("[Lunyx] could not create ESP drawings for " .. tostring(player) .. ": " .. tostring(data))
+		return nil
+	end
+	return data
 end
 
 local function CreatePlayerTracking(player)
@@ -525,65 +644,38 @@ local function CreatePlayerTracking(player)
 		CharAddedConn = nil,
 	}
 
-	BindCharacter(player, entry, player.Character)
+	local data = BuildEspDrawings(player)
+	if not data then
+		return
+	end
+
+	local okBind, bindErr = pcall(BindCharacter, player, entry, player.Character)
+	if not okBind then
+		warn("[Lunyx] could not bind character for " .. tostring(player) .. ": " .. tostring(bindErr))
+		for key, drawing in pairs(data) do
+			if key ~= "Bones" then
+				pcall(function()
+					drawing:Remove()
+				end)
+			end
+		end
+		if entry.CharConns then
+			for _, conn in ipairs(entry.CharConns) do
+				conn:Disconnect()
+			end
+		end
+		return
+	end
+
 	entry.CharAddedConn = player.CharacterAdded:Connect(function(char)
-		BindCharacter(player, entry, char)
+		local okAdded, errAdded = pcall(BindCharacter, player, entry, char)
+		if not okAdded then
+			warn("[Lunyx] character rebind failed for " .. tostring(player) .. ": " .. tostring(errAdded))
+		end
 	end)
 
 	PlayerCache[player] = entry
-
-	ESPCache[player] = {
-		BoxOutline = NewDrawing("Square", {
-			Thickness = 3,
-			Filled = false,
-			Color = Config.Box.OutlineColor,
-			Visible = false,
-		}),
-		Box = NewDrawing("Square", {
-			Thickness = Config.Box.Thickness,
-			Filled = false,
-			Color = Config.Box.Color,
-			Visible = false,
-		}),
-		HealthOutline = NewDrawing("Square", {
-			Thickness = 1,
-			Filled = true,
-			Color = Config.HealthBar.BackgroundColor,
-			Visible = false,
-		}),
-		HealthFill = NewDrawing("Square", {
-			Thickness = 1,
-			Filled = true,
-			Color = Config.HealthBar.HighColor,
-			Visible = false,
-		}),
-		Name = NewDrawing("Text", {
-			Center = true,
-			Outline = true,
-			OutlineColor = Color3.fromRGB(8, 10, 14),
-			Font = Drawing.Fonts.Plex,
-			Size = Config.Name.Size,
-			Color = Config.Name.Color,
-			Text = Config.Name.UseDisplayName and player.DisplayName or player.Name,
-			Visible = false,
-		}),
-		Distance = NewDrawing("Text", {
-			Center = true,
-			Outline = true,
-			OutlineColor = Color3.fromRGB(8, 10, 14),
-			Font = Drawing.Fonts.Plex,
-			Size = Config.Distance.Size,
-			Color = Config.Distance.Color,
-			Visible = false,
-		}),
-		Tracer = NewDrawing("Line", {
-			Thickness = Config.Tracer.Thickness,
-			Color = Config.Tracer.Color,
-			Transparency = 0.2,
-			Visible = false,
-		}),
-		Bones = {},
-	}
+	ESPCache[player] = data
 end
 
 local function HideESP(data)
@@ -665,7 +757,14 @@ local function GetBoundingBox(entry)
 	local w = math.clamp(h * Config.Box.WidthRatio, MIN_BOX_WIDTH_PX, 400)
 	local x = centerX - (w * 0.5)
 
-	return math.floor(x), math.floor(minY), math.floor(w), math.floor(h)
+	local fx, fy, fw, fh = math.floor(x), math.floor(minY), math.floor(w), math.floor(h)
+	if fx ~= fx or fy ~= fy or fw ~= fw or fh ~= fh then
+		return nil
+	end
+	if math.abs(fx) > 1e5 or math.abs(fy) > 1e5 or fh > 1e5 then
+		return nil
+	end
+	return fx, fy, fw, fh
 end
 
 --// Aim bone resolution
@@ -858,6 +957,14 @@ local function GetSmoothVelocity(entry, part, now)
 end
 
 local function PredictPosition(camPos, basePos, vel, now)
+	local PREDICT_VEL_CAP = 150 -- studs/s, uncalibrated sanity cap against teleport spikes
+	local vmag = vel.Magnitude
+	if vmag ~= vmag or vmag == math.huge then
+		return basePos
+	end
+	if vmag > PREDICT_VEL_CAP then
+		vel = vel * (PREDICT_VEL_CAP / vmag)
+	end
 	local speed = Config.Aimbot.ProjectileSpeed
 	if speed and speed > 0.01 then
 		local t = 0
@@ -1149,6 +1256,150 @@ end
 local lastESPUpdate = 0
 local lastAimWarn = 0
 
+local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showBox, showHp, showName, showDist, showTracer, showSkeleton)
+	if not Config.Enabled or (Config.Ignore.ESP and IsIgnored(player)) or not IsEntryValid(entry, player, true) then
+		HideESP(data)
+		return
+	end
+
+	if (now - entry.LastRigTime) >= 0.5 then
+		entry.LastRigTime = now
+		RecomputeRigBounds(entry)
+	end
+
+	local rootPos = entry.RootPart.Position
+	local delta = rootPos - camPos
+	local distSq = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
+	if distSq > maxRangeSq then
+		HideESP(data)
+		return
+	end
+
+	if Config.WallCheck then
+		local checkPart = (entry.Head and entry.Head.Parent) and entry.Head or entry.RootPart
+		if not IsEspVisible(entry, camPos, checkPart.Position, now) then
+			HideESP(data)
+			return
+		end
+	end
+
+	local x, y, w, h = GetBoundingBox(entry)
+	if not x then
+		HideESP(data)
+		return
+	end
+
+	local midX = x + (w * 0.5)
+	local geomChanged = x ~= entry.LastX or y ~= entry.LastY or w ~= entry.LastW or h ~= entry.LastH
+	if geomChanged then
+		entry.LastX, entry.LastY, entry.LastW, entry.LastH = x, y, w, h
+	end
+
+	if showBox then
+		local thick = Config.Box.Thickness
+		if data.Box.Thickness ~= thick then
+			data.Box.Thickness = thick
+		end
+		if data.BoxOutline.Thickness ~= thick + 2 then
+			data.BoxOutline.Thickness = thick + 2
+		end
+		if geomChanged or not data.Box.Visible then
+			data.BoxOutline.Position = Vector2.new(x, y)
+			data.BoxOutline.Size = Vector2.new(w, h)
+			data.Box.Position = Vector2.new(x, y)
+			data.Box.Size = Vector2.new(w, h)
+		end
+		if not data.Box.Visible then
+			data.BoxOutline.Visible = true
+			data.Box.Visible = true
+		end
+	else
+		data.BoxOutline.Visible = false
+		data.Box.Visible = false
+	end
+
+	if showHp then
+		local hp, maxHp = entry.Hp, entry.MaxHp
+		local hpRatio = math.clamp((hp or 0) / math.max(maxHp or 1, 1), 0, 1)
+		local barW = Config.HealthBar.Width
+		local barX = x - Config.HealthBar.Padding - barW
+		local fillH = math.max(1, math.floor(h * hpRatio))
+		local fillY = y + (h - fillH)
+
+		local hpShown = data.HealthFill.Visible
+		if geomChanged or not hpShown then
+			data.HealthOutline.Position = Vector2.new(barX - 1, y - 1)
+			data.HealthOutline.Size = Vector2.new(barW + 2, h + 2)
+		end
+		if geomChanged or fillH ~= entry.LastFillH or not hpShown then
+			entry.LastFillH = fillH
+			data.HealthFill.Position = Vector2.new(barX, fillY)
+			data.HealthFill.Size = Vector2.new(barW, fillH)
+		end
+		if math.abs(hpRatio - entry.LastHpRatio) >= 0.03 then
+			entry.LastHpRatio = hpRatio
+			data.HealthFill.Color = Config.HealthBar.LowColor:Lerp(Config.HealthBar.HighColor, hpRatio)
+		end
+		if not hpShown then
+			data.HealthOutline.Visible = true
+			data.HealthFill.Visible = true
+		end
+	else
+		data.HealthOutline.Visible = false
+		data.HealthFill.Visible = false
+	end
+
+	if showName then
+		local label = Config.Name.UseDisplayName and player.DisplayName or player.Name
+		if data.Name.Text ~= label then
+			data.Name.Text = label
+		end
+		if geomChanged or not data.Name.Visible then
+			data.Name.Position = Vector2.new(midX, y - Config.Name.Size - 4)
+		end
+		if not data.Name.Visible then
+			data.Name.Visible = true
+		end
+	else
+		data.Name.Visible = false
+	end
+
+	if showDist then
+		local studs = math.floor(math.sqrt(distSq) + 0.5)
+		if studs ~= entry.LastStuds then
+			entry.LastStuds = studs
+			data.Distance.Text = string.format("[%d studs]", studs)
+		end
+		if geomChanged or not data.Distance.Visible then
+			data.Distance.Position = Vector2.new(midX, y + h + 3)
+		end
+		if not data.Distance.Visible then
+			data.Distance.Visible = true
+		end
+	else
+		data.Distance.Visible = false
+	end
+
+	if showTracer then
+		local vp = Camera.ViewportSize
+		data.Tracer.From = Vector2.new(vp.X * 0.5, vp.Y)
+		data.Tracer.To = Vector2.new(midX, y + h)
+		data.Tracer.Color = Config.Tracer.Color
+		data.Tracer.Transparency = 0.2
+		data.Tracer.Visible = true
+	else
+		data.Tracer.Visible = false
+	end
+
+	if showSkeleton then
+		UpdateBones(entry, data)
+	else
+		for _, line in pairs(data.Bones) do
+			if line.Visible then line.Visible = false end
+		end
+	end
+end
+
 local function OnRender(dt)
 	Camera = workspace.CurrentCamera
 	if not Camera then
@@ -1180,6 +1431,9 @@ local function OnRender(dt)
 	local camPos = camCF.Position
 
 	local aimOk, aimErr = pcall(StepAimbot, Camera, camCF, camPos, dt, now)
+	if not aimOk then
+		MouseRemX, MouseRemY = 0, 0
+	end
 	if not aimOk and (now - lastAimWarn) > 5 then
 		lastAimWarn = now
 		warn("[Lunyx] aimbot step failed: " .. tostring(aimErr))
@@ -1200,149 +1454,14 @@ local function OnRender(dt)
 
 	for player, entry in pairs(PlayerCache) do
 		local data = ESPCache[player]
-		if not data then
-			continue
-		end
-
-		if not Config.Enabled or (Config.Ignore.ESP and IsIgnored(player)) or not IsEntryValid(entry, player, true) then
-			HideESP(data)
-			continue
-		end
-
-		if (now - entry.LastRigTime) >= 0.5 then
-			entry.LastRigTime = now
-			RecomputeRigBounds(entry)
-		end
-
-		local rootPos = entry.RootPart.Position
-		local delta = rootPos - camPos
-		local distSq = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
-		if distSq > maxRangeSq then
-			HideESP(data)
-			continue
-		end
-
-		if Config.WallCheck then
-			local checkPart = (entry.Head and entry.Head.Parent) and entry.Head or entry.RootPart
-			if not IsEspVisible(entry, camPos, checkPart.Position, now) then
-				HideESP(data)
-				continue
-			end
-		end
-
-		local x, y, w, h = GetBoundingBox(entry)
-		if not x then
-			HideESP(data)
-			continue
-		end
-
-		local midX = x + (w * 0.5)
-		local geomChanged = x ~= entry.LastX or y ~= entry.LastY or w ~= entry.LastW or h ~= entry.LastH
-		if geomChanged then
-			entry.LastX, entry.LastY, entry.LastW, entry.LastH = x, y, w, h
-		end
-
-		if showBox then
-			local thick = Config.Box.Thickness
-			if data.Box.Thickness ~= thick then
-				data.Box.Thickness = thick
-			end
-			if data.BoxOutline.Thickness ~= thick + 2 then
-				data.BoxOutline.Thickness = thick + 2
-			end
-			if geomChanged or not data.Box.Visible then
-				data.BoxOutline.Position = Vector2.new(x, y)
-				data.BoxOutline.Size = Vector2.new(w, h)
-				data.Box.Position = Vector2.new(x, y)
-				data.Box.Size = Vector2.new(w, h)
-			end
-			if not data.Box.Visible then
-				data.BoxOutline.Visible = true
-				data.Box.Visible = true
-			end
-		else
-			data.BoxOutline.Visible = false
-			data.Box.Visible = false
-		end
-
-		if showHp then
-			local hp, maxHp = entry.Hp, entry.MaxHp
-			local hpRatio = math.clamp((hp or 0) / math.max(maxHp or 1, 1), 0, 1)
-			local barW = Config.HealthBar.Width
-			local barX = x - Config.HealthBar.Padding - barW
-			local fillH = math.max(1, math.floor(h * hpRatio))
-			local fillY = y + (h - fillH)
-
-			local hpShown = data.HealthFill.Visible
-			if geomChanged or not hpShown then
-				data.HealthOutline.Position = Vector2.new(barX - 1, y - 1)
-				data.HealthOutline.Size = Vector2.new(barW + 2, h + 2)
-			end
-			if geomChanged or fillH ~= entry.LastFillH or not hpShown then
-				entry.LastFillH = fillH
-				data.HealthFill.Position = Vector2.new(barX, fillY)
-				data.HealthFill.Size = Vector2.new(barW, fillH)
-			end
-			if math.abs(hpRatio - entry.LastHpRatio) >= 0.03 then
-				entry.LastHpRatio = hpRatio
-				data.HealthFill.Color = Config.HealthBar.LowColor:Lerp(Config.HealthBar.HighColor, hpRatio)
-			end
-			if not hpShown then
-				data.HealthOutline.Visible = true
-				data.HealthFill.Visible = true
-			end
-		else
-			data.HealthOutline.Visible = false
-			data.HealthFill.Visible = false
-		end
-
-		if showName then
-			local label = Config.Name.UseDisplayName and player.DisplayName or player.Name
-			if data.Name.Text ~= label then
-				data.Name.Text = label
-			end
-			if geomChanged or not data.Name.Visible then
-				data.Name.Position = Vector2.new(midX, y - Config.Name.Size - 4)
-			end
-			if not data.Name.Visible then
-				data.Name.Visible = true
-			end
-		else
-			data.Name.Visible = false
-		end
-
-		if showDist then
-			local studs = math.floor(math.sqrt(distSq) + 0.5)
-			if studs ~= entry.LastStuds then
-				entry.LastStuds = studs
-				data.Distance.Text = string.format("[%d studs]", studs)
-			end
-			if geomChanged or not data.Distance.Visible then
-				data.Distance.Position = Vector2.new(midX, y + h + 3)
-			end
-			if not data.Distance.Visible then
-				data.Distance.Visible = true
-			end
-		else
-			data.Distance.Visible = false
-		end
-
-		if showTracer then
-			local vp = Camera.ViewportSize
-			data.Tracer.From = Vector2.new(vp.X * 0.5, vp.Y)
-			data.Tracer.To = Vector2.new(midX, y + h)
-			data.Tracer.Color = Config.Tracer.Color
-			data.Tracer.Transparency = 0.2
-			data.Tracer.Visible = true
-		else
-			data.Tracer.Visible = false
-		end
-
-		if showSkeleton then
-			UpdateBones(entry, data)
-		else
-			for _, line in pairs(data.Bones) do
-				if line.Visible then line.Visible = false end
+		if data then
+			local okDraw, errDraw = pcall(DrawPlayerEsp, player, entry, data, now, camPos, maxRangeSq, showBox, showHp, showName, showDist, showTracer, showSkeleton)
+			if not okDraw then
+				pcall(HideESP, data)
+				if (now - (entry.ErrWarnAt or 0)) > 5 then
+					entry.ErrWarnAt = now
+					warn("[Lunyx] ESP update failed for " .. tostring(player) .. ": " .. tostring(errDraw))
+				end
 			end
 		end
 	end
@@ -1753,8 +1872,9 @@ local function Notify(msg)
 	end)
 end
 
+local WM_X, WM_Y = 16, 64 -- ScreenGui uses IgnoreGuiInset, so Y must clear the Roblox top bar
 local Watermark = Make("TextLabel", {
-	Position = UDim2.fromOffset(16, 16), Size = UDim2.fromOffset(0, 28), AutomaticSize = Enum.AutomaticSize.X,
+	Position = UDim2.fromOffset(WM_X, WM_Y), Size = UDim2.fromOffset(0, 28), AutomaticSize = Enum.AutomaticSize.X,
 	BackgroundColor3 = UI.BgMain, BackgroundTransparency = 0.1, Font = FM, TextColor3 = UI.Text, TextSize = 12,
 	Text = "LUNYX  |  v" .. VERSION, Visible = Config.Watermark, ClipsDescendants = true, Parent = ScreenGui,
 })
@@ -1793,6 +1913,10 @@ local function SetMenu(open)
 		Listening = nil
 	end
 	menuOpen = open
+	if not open then
+		draggingWindow = false
+		activeSliderUpdater = nil
+	end
 	if open then
 		Main.Visible = true
 		Tween(MainScale, { Scale = 1 }, 0.22, Enum.EasingStyle.Back)
@@ -2770,7 +2894,7 @@ local function ReadConfigFile()
 		local okExists, exists = pcall(isfile, name)
 		if okExists and exists then
 			local okRead, raw = pcall(readfile, name)
-			if okRead then
+			if okRead and typeof(raw) == "string" and #raw <= 262144 then
 				local okDecode, data = pcall(function() return HttpService:JSONDecode(raw) end)
 				if okDecode and typeof(data) == "table" then
 					return data
@@ -2787,7 +2911,11 @@ local function SaveConfig()
 		return
 	end
 	local ok = pcall(function()
-		writefile(CONFIG_FILE, HttpService:JSONEncode(Serialize()))
+		local json = HttpService:JSONEncode(Serialize())
+		writefile(CONFIG_FILE, json)
+		if readfile(CONFIG_FILE) ~= json then
+			error("readback mismatch")
+		end
 	end)
 	Notify(ok and "Config saved" or "Save failed")
 end
@@ -2990,7 +3118,7 @@ local InputBeganConn = UserInputService.InputBegan:Connect(function(input, proce
 		Listening.Capture(input)
 		return
 	end
-	if Config.Aimbot.ToggleMode and Config.Aimbot.Enabled then
+	if Config.Aimbot.ToggleMode and Config.Aimbot.Enabled and not UserInputService:GetFocusedTextBox() then
 		local hk = Config.Aimbot.HoldKey
 		if typeof(hk) == "EnumItem"
 			and ((hk.EnumType == Enum.KeyCode and input.KeyCode == hk)
