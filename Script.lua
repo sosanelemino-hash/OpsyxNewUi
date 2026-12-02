@@ -1,4 +1,4 @@
---// Lunyx v0.0.9
+--// Lunyx v0.0.8
 -- 0.0.3: cache and lifetime fixes, skeleton + tracer ESP, header drag fix, stable config filename.
 -- 0.0.4: angular aim steering, max-turn-speed cap, smoothed velocity prediction, projectile
 --        lead solver, Auto aim bone, target priority modes, switch hysteresis, hold/toggle,
@@ -19,7 +19,6 @@
 --        ignores keys typed into a text box; menu close drops drag and slider state; config files
 --        are size-capped on read and verified by readback on save; re-execution runs the old
 --        cleanup before destroying the old GUI; the debug dump helper is type- and size-bounded.
--- 0.0.9: Behind Alert. Off-view enemies get a ring arrow, distance label and a BEHIND warning.
 
 --// Services
 local Players = game:GetService("Players")
@@ -57,7 +56,7 @@ if not (Drawing and Drawing.new) then
 	return
 end
 
-local VERSION = "0.0.9"
+local VERSION = "0.0.8"
 
 --// Lifetime
 local Cleanups = {}
@@ -126,17 +125,6 @@ local Config = {
 		Enabled = false,
 		Color = Color3.fromRGB(115, 175, 255),
 		Thickness = 1.5,
-	},
-	Behind = {
-		Enabled = true,
-		Range = 150,      -- studs, uncalibrated: set to the real engagement range of your game
-		ShowAngle = 90,   -- degrees from view direction; beyond this an enemy counts as "behind"
-		Radius = 110,     -- px from screen center to the arrow base
-		ArrowSize = 14,
-		ShowDistance = true,
-		ShowWarning = true,
-		Color = Color3.fromRGB(255, 190, 70),
-		NearColor = Color3.fromRGB(245, 70, 95),
 	},
 
 	Aimbot = {
@@ -1264,177 +1252,6 @@ local function UpdateBones(entry, data)
 	end
 end
 
---// Behind Alert
-local BehindUnsupported = false
-
-local BehindWarn = nil
-do
-	local ok, obj = pcall(NewDrawing, "Text", {
-		Center = true,
-		Outline = true,
-		OutlineColor = Color3.fromRGB(8, 10, 14),
-		Font = Drawing.Fonts.Plex,
-		Size = 18,
-		Color = Config.Behind.NearColor,
-		Visible = false,
-	})
-	if ok then
-		BehindWarn = obj
-	else
-		warn("[Lunyx] behind warning text unavailable: " .. tostring(obj))
-	end
-end
-OnUnload(function()
-	if BehindWarn then
-		BehindWarn:Remove()
-		BehindWarn = nil
-	end
-end)
-
--- Pure: horizontal forward of the camera as a unit Vector2 (x, z). When the camera looks
--- almost straight up or down, the camera's up vector supplies the heading instead.
-local function FlatForward(camCF)
-	local look = camCF.LookVector
-	local fx, fz = look.X, look.Z
-	if fx * fx + fz * fz < 0.01 then
-		local up = camCF.UpVector
-		local sign = look.Y < 0 and 1 or -1
-		fx, fz = up.X * sign, up.Z * sign
-	end
-	local len = math.sqrt(fx * fx + fz * fz)
-	if len ~= len or len < 1e-3 or len == math.huge then
-		return nil
-	end
-	return Vector2.new(fx / len, fz / len)
-end
-
--- Pure: signed angle in radians between forward and the horizontal offset.
--- 0 = straight ahead, +pi/2 = right, +-pi = directly behind. Returns nil when degenerate.
-local function HorizontalBearing(fwd, offset)
-	local ox, oz = offset.X, offset.Z
-	local hm = math.sqrt(ox * ox + oz * oz)
-	if hm ~= hm or hm == math.huge or hm < 0.5 then
-		return nil
-	end
-	local ahead = ox * fwd.X + oz * fwd.Y
-	local right = ox * (-fwd.Y) + oz * fwd.X
-	return math.atan2(right, ahead)
-end
-
-local function HideArrow(data)
-	local a = data.Arrow
-	if a and a.Visible then
-		a.Visible = false
-	end
-	local t = data.ArrowText
-	if t and t.Visible then
-		t.Visible = false
-	end
-end
-
--- Returns the distance in studs when an arrow is shown, otherwise nil.
-local function UpdateBehindArrow(player, entry, data, camPos, fwd, vp)
-	local cfg = Config.Behind
-	if not cfg.Enabled or not fwd or BehindUnsupported then
-		HideArrow(data)
-		return nil
-	end
-	if (Config.Ignore.ESP and IsIgnored(player)) or not IsEntryValid(entry, player, true) then
-		HideArrow(data)
-		return nil
-	end
-
-	local offset = entry.RootPart.Position - camPos
-	local dist = offset.Magnitude
-	if dist ~= dist or dist == math.huge or dist > cfg.Range then
-		HideArrow(data)
-		return nil
-	end
-	local bearing = HorizontalBearing(fwd, offset)
-	if not bearing or math.abs(bearing) < math.rad(cfg.ShowAngle) then
-		HideArrow(data)
-		return nil
-	end
-
-	if not data.Arrow then
-		local ok, res = pcall(NewDrawing, "Triangle", { Filled = true, Thickness = 1, Color = cfg.Color, Visible = false })
-		if not ok then
-			BehindUnsupported = true
-			warn("[Lunyx] Triangle drawing unavailable, Behind Alert disabled: " .. tostring(res))
-			return nil
-		end
-		data.Arrow = res
-	end
-	if data.ArrowText == nil then
-		local ok, res = pcall(NewDrawing, "Text", {
-			Center = true,
-			Outline = true,
-			OutlineColor = Color3.fromRGB(8, 10, 14),
-			Font = Drawing.Fonts.Plex,
-			Size = 12,
-			Color = cfg.Color,
-			Visible = false,
-		})
-		data.ArrowText = ok and res or false
-	end
-
-	local cx, cy = vp.X * 0.5, vp.Y * 0.5
-	local size = cfg.ArrowSize
-	local r = math.min(cfg.Radius, math.max(math.min(cx, cy) - size - 8, 20))
-	local dx, dy = math.sin(bearing), -math.cos(bearing) -- screen: up = ahead, down = behind
-	local px, py = -dy, dx
-	local bx, by = cx + dx * r, cy + dy * r
-	local tipX, tipY = cx + dx * (r + size), cy + dy * (r + size)
-	local half = size * 0.7
-	local ax, ay = bx + px * half, by + py * half
-	local cxx, cyy = bx - px * half, by - py * half
-	if tipX ~= tipX or tipY ~= tipY or ax ~= ax or ay ~= ay or cxx ~= cxx or cyy ~= cyy then
-		HideArrow(data)
-		return nil
-	end
-
-	local t = math.clamp(dist / math.max(cfg.Range, 1), 0, 1)
-	local color = cfg.NearColor:Lerp(cfg.Color, t)
-	local arrow = data.Arrow
-	arrow.PointA = Vector2.new(tipX, tipY)
-	arrow.PointB = Vector2.new(ax, ay)
-	arrow.PointC = Vector2.new(cxx, cyy)
-	arrow.Color = color
-	arrow.Transparency = 1 - 0.45 * t
-	arrow.Visible = true
-
-	local label = data.ArrowText
-	if label then
-		if cfg.ShowDistance then
-			local studs = math.floor(dist + 0.5)
-			if studs ~= entry.LastArrowStuds then
-				entry.LastArrowStuds = studs
-				label.Text = string.format("%d", studs)
-			end
-			label.Position = Vector2.new(cx + dx * (r - 14), cy + dy * (r - 14) - label.Size * 0.5)
-			label.Color = color
-			label.Visible = true
-		elseif label.Visible then
-			label.Visible = false
-		end
-	end
-	return dist
-end
-
-local function UpdateBehindWarning(count, nearest, vp)
-	if not BehindWarn then
-		return
-	end
-	if Config.Behind.Enabled and Config.Behind.ShowWarning and count > 0 then
-		BehindWarn.Text = string.format("! BEHIND x%d  %d st", count, math.floor(nearest + 0.5))
-		BehindWarn.Position = Vector2.new(vp.X * 0.5, vp.Y * 0.18)
-		BehindWarn.Color = Config.Behind.NearColor
-		BehindWarn.Visible = true
-	elseif BehindWarn.Visible then
-		BehindWarn.Visible = false
-	end
-end
-
 --// Render Loop
 local lastESPUpdate = 0
 local lastAimWarn = 0
@@ -1635,13 +1452,6 @@ local function OnRender(dt)
 	local showTracer = Config.Enabled and Config.Tracer.Enabled
 	local showSkeleton = Config.Enabled and Config.Skeleton.Enabled
 
-	local vp = Camera.ViewportSize
-	local fwd = nil
-	if Config.Behind.Enabled and IsLocalAlive() then
-		fwd = FlatForward(camCF)
-	end
-	local behindCount, behindNearest = 0, math.huge
-
 	for player, entry in pairs(PlayerCache) do
 		local data = ESPCache[player]
 		if data then
@@ -1653,26 +1463,8 @@ local function OnRender(dt)
 					warn("[Lunyx] ESP update failed for " .. tostring(player) .. ": " .. tostring(errDraw))
 				end
 			end
-
-			local okArrow, arrowDist = pcall(UpdateBehindArrow, player, entry, data, camPos, fwd, vp)
-			if okArrow then
-				if arrowDist then
-					behindCount += 1
-					if arrowDist < behindNearest then
-						behindNearest = arrowDist
-					end
-				end
-			else
-				pcall(HideArrow, data)
-				if (now - (entry.ArrowErrAt or 0)) > 5 then
-					entry.ArrowErrAt = now
-					warn("[Lunyx] Behind Alert failed for " .. tostring(player) .. ": " .. tostring(arrowDist))
-				end
-			end
 		end
 	end
-
-	pcall(UpdateBehindWarning, behindCount, behindNearest, vp)
 end
 
 _G.LunyxEspWhy = function()
@@ -2952,15 +2744,6 @@ local Persist = {
 	{ path = { "Skeleton", "Color" }, kind = "color" },
 	{ path = { "Tracer", "Enabled" }, kind = "bool" },
 	{ path = { "Tracer", "Color" }, kind = "color" },
-	{ path = { "Behind", "Enabled" }, kind = "bool" },
-	{ path = { "Behind", "ShowDistance" }, kind = "bool" },
-	{ path = { "Behind", "ShowWarning" }, kind = "bool" },
-	{ path = { "Behind", "Range" }, kind = "num", min = 20, max = 1500 },
-	{ path = { "Behind", "ShowAngle" }, kind = "num", min = 60, max = 150 },
-	{ path = { "Behind", "Radius" }, kind = "num", min = 60, max = 400 },
-	{ path = { "Behind", "ArrowSize" }, kind = "num", min = 8, max = 30 },
-	{ path = { "Behind", "Color" }, kind = "color" },
-	{ path = { "Behind", "NearColor" }, kind = "color" },
 	{ path = { "Aimbot", "Enabled" }, kind = "bool" },
 	{ path = { "Aimbot", "ToggleMode" }, kind = "bool" },
 	{ path = { "Aimbot", "VisibilityCheck" }, kind = "bool" },
@@ -3232,14 +3015,6 @@ AddToggle(PageVis, "Tracer Lines", { "Tracer", "Enabled" })
 AddSection(PageVis, "Sizing")
 AddSlider(PageVis, "Box Thickness", { "Box", "Thickness" }, 1, 4, 1, "px")
 AddSlider(PageVis, "HP Bar Width", { "HealthBar", "Width" }, 1, 6, 1, "px")
-AddSection(PageVis, "Behind Alert")
-AddToggle(PageVis, "Behind Alert", { "Behind", "Enabled" })
-AddToggle(PageVis, "Warning Text", { "Behind", "ShowWarning" })
-AddToggle(PageVis, "Arrow Distance", { "Behind", "ShowDistance" })
-AddSlider(PageVis, "Alert Range", { "Behind", "Range" }, 20, 1500, 10, "st")
-AddSlider(PageVis, "Trigger Angle", { "Behind", "ShowAngle" }, 60, 150, 5, "°")
-AddSlider(PageVis, "Ring Radius", { "Behind", "Radius" }, 60, 400, 5, "px")
-AddSlider(PageVis, "Arrow Size", { "Behind", "ArrowSize" }, 8, 30, 1, "px")
 
 -- Ignore
 AddSection(PageIgn, "Ignore List")
@@ -3315,13 +3090,6 @@ AddSection(PageCol, "Aimbot")
 AddColor(PageCol, "FOV Ring", function() return Config.Aimbot.FOVColor end, function(c)
 	Config.Aimbot.FOVColor = c
 	ApplyEspColors()
-end)
-AddSection(PageCol, "Behind Alert")
-AddColor(PageCol, "Arrow (far)", function() return Config.Behind.Color end, function(c)
-	Config.Behind.Color = c
-end)
-AddColor(PageCol, "Arrow (near)", function() return Config.Behind.NearColor end, function(c)
-	Config.Behind.NearColor = c
 end)
 
 -- Settings
@@ -3405,3 +3173,4 @@ OnUnload(function()
 	InputChangedConn:Disconnect()
 	InputEndedConn:Disconnect()
 end)
+print("Script Loaded✅")
