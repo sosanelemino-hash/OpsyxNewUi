@@ -1,4 +1,15 @@
---// Lunyx v0.2.1
+--// Lunyx v0.2.3
+-- 0.2.3: line-of-sight raycast fix.
+--        * Opaque non-collidable geometry now blocks visibility instead of being skipped.
+--        * A second RespectCanCollide ray pass catches solid parts with CanQuery disabled.
+--        * Transparent decoration pass-through is bounded; excess hits fail closed.
+--        * Avoids BruteForceAllSlow to preserve render performance.
+-- 0.2.2: defensive runtime hardening; no feature logic intentionally removed.
+--        * Executor UI/Drawing capability checks no longer trust a truthy non-function or a throwing gethui.
+--        * Unload is idempotent, drains cleanup registrations safely, and isolates every cleanup failure.
+--        * Health, vector, raycast-surface, and target-score validation reject non-finite values.
+--        * UI tweens fall back to direct property updates if creation, signal hookup, or playback fails.
+--        * Connection teardown is isolated so one stale connection cannot prevent the remaining cleanup.
 -- 0.2.1: off-screen arrows now use Line primitives instead of Triangle/Quad drawings.
 --        Some executors return an unusable numeric handle for Triangle, which previously
 --        aborted arrow creation. The line-based swallowtail keeps the same ring, easing,
@@ -103,13 +114,26 @@ local LocalPlayer = Players.LocalPlayer
 local Camera = workspace.CurrentCamera
 
 --// Clean Re-Execution
-local UIParent = (gethui and gethui()) or CoreGui
+-- Run the previous instance's teardown before touching its GUI or shared render binding.
 if typeof(_G.LunyxCombatESP_Cleanup) == "function" then
 	pcall(_G.LunyxCombatESP_Cleanup)
 	_G.LunyxCombatESP_Cleanup = nil
 end
 
-for _, parent in ipairs({ UIParent, CoreGui }) do
+-- gethui is executor-specific and may be absent, non-callable, or throw. CoreGui is the safe fallback.
+local UIParent = CoreGui
+if typeof(gethui) == "function" then
+	local okHui, candidate = pcall(gethui)
+	if okHui and typeof(candidate) == "Instance" then
+		UIParent = candidate
+	end
+end
+
+local cleanupParents = { UIParent }
+if UIParent ~= CoreGui then
+	cleanupParents[#cleanupParents + 1] = CoreGui
+end
+for _, parent in ipairs(cleanupParents) do
 	local ok, old = pcall(function()
 		return parent:FindFirstChild("LunyxESP_UI")
 	end)
@@ -121,30 +145,58 @@ for _, parent in ipairs({ UIParent, CoreGui }) do
 end
 
 local hasMouseRel = (typeof(mousemoverel) == "function")
-
-if not (Drawing and Drawing.new) then
-	warn("[Lunyx] Drawing library not available in this executor; nothing was created")
+local drawingAvailable = false
+local drawingCheckOk = pcall(function()
+	drawingAvailable = Drawing ~= nil and typeof(Drawing.new) == "function"
+end)
+if not drawingCheckOk or not drawingAvailable then
+	warn("[Lunyx] Drawing library unavailable; this executor cannot run the ESP overlay")
 	return
 end
 
-local VERSION = "0.2.1"
+local VERSION = "0.2.3"
 
 --// Lifetime
 local Cleanups = {}
+local IsUnloading = false
+local IsUnloaded = false
 
 local function OnUnload(fn)
+	if typeof(fn) ~= "function" then
+		return false
+	end
+	if IsUnloading or IsUnloaded then
+		local ok, err = pcall(fn)
+		if not ok then
+			warn("[Lunyx] late cleanup step failed: " .. tostring(err))
+		end
+		return false
+	end
 	Cleanups[#Cleanups + 1] = fn
+	return true
 end
 
 local function Unload()
-	local pending = Cleanups
-	Cleanups = {}
-	for i = #pending, 1, -1 do
-		local ok, err = pcall(pending[i])
+	if IsUnloading or IsUnloaded then
+		return
+	end
+	IsUnloading = true
+	local processed = 0
+	while #Cleanups > 0 do
+		processed += 1
+		local fn = table.remove(Cleanups)
+		local ok, err = pcall(fn)
 		if not ok then
 			warn("[Lunyx] cleanup step failed: " .. tostring(err))
 		end
+		if processed >= 512 then
+			warn("[Lunyx] cleanup safety cap reached; dropping remaining cleanup callbacks")
+			table.clear(Cleanups)
+			break
+		end
 	end
+	IsUnloading = false
+	IsUnloaded = true
 	if _G.LunyxCombatESP_Cleanup == Unload then
 		_G.LunyxCombatESP_Cleanup = nil
 	end
@@ -154,6 +206,12 @@ _G.LunyxCombatESP_Cleanup = Unload
 -- Everything below runs inside Boot. A load-time error then unloads whatever was already created instead of
 -- leaving the render loop alive with no menu. The body is deliberately not re-indented, to keep the diff small.
 local function Boot()
+
+local function SafeDisconnect(connection)
+	if connection then
+		pcall(function() connection:Disconnect() end)
+	end
+end
 
 --// Configuration
 local Config = {
@@ -248,6 +306,20 @@ local Adapter = {
 	CustomReadHealth = nil,
 }
 
+local function IsFiniteNumber(value)
+	return typeof(value) == "number"
+		and value == value
+		and value ~= math.huge
+		and value ~= -math.huge
+end
+
+local function IsFiniteVector3(value)
+	return typeof(value) == "Vector3"
+		and IsFiniteNumber(value.X)
+		and IsFiniteNumber(value.Y)
+		and IsFiniteNumber(value.Z)
+end
+
 local function ReadHealth(entry)
 	local char = entry.Character
 	if not char then
@@ -272,11 +344,11 @@ local function ReadHealth(entry)
 		hp, maxHp = hum.Health, hum.MaxHealth
 	end
 
-	if typeof(hp) ~= "number" or hp ~= hp then
+	if not IsFiniteNumber(hp) then
 		return nil
 	end
 	hp = math.clamp(hp, -1e9, 1e9)
-	if typeof(maxHp) ~= "number" or maxHp ~= maxHp or maxHp <= 0 or maxHp > 1e9 then
+	if not IsFiniteNumber(maxHp) or maxHp <= 0 or maxHp > 1e9 then
 		entry.PeakHp = math.max(entry.PeakHp or 0, hp)
 		maxHp = math.max(entry.PeakHp, 1)
 	end
@@ -339,16 +411,43 @@ OnUnload(function()
 	_G.LunyxDumpCharacter = nil
 end)
 
---// Shared Raycast Filter
-local RayParams = RaycastParams.new()
-RayParams.FilterType = Enum.RaycastFilterType.Exclude
-RayParams.IgnoreWater = true
+--// Shared Raycast Filters
+-- QueryRayParams sees CanQuery parts (including non-collidable visual geometry).
+-- SolidRayParams additionally sees CanCollide parts even when CanQuery is disabled.
+-- Avoid BruteForceAllSlow: it is explicitly documented as expensive for live experiences.
+local QueryRayParams = RaycastParams.new()
+QueryRayParams.FilterType = Enum.RaycastFilterType.Exclude
+QueryRayParams.IgnoreWater = true
+QueryRayParams.RespectCanCollide = false
+
+local SolidRayParams = RaycastParams.new()
+SolidRayParams.FilterType = Enum.RaycastFilterType.Exclude
+SolidRayParams.IgnoreWater = true
+SolidRayParams.RespectCanCollide = true
 
 local RayIgnore = {}
+local MAX_TRANSPARENT_HITS = 12
+
+local function IsTargetCharacterHit(hit, targetCharacter)
+	local ok, result = pcall(function()
+		return hit:IsDescendantOf(targetCharacter)
+	end)
+	return ok and result == true
+end
 
 local function HasLineOfSight(originPos, targetPos, targetCharacter)
-	if not targetCharacter then
+	if not targetCharacter or typeof(targetCharacter) ~= "Instance"
+		or not IsFiniteVector3(originPos) or not IsFiniteVector3(targetPos) then
 		return false
+	end
+
+	local fullDelta = targetPos - originPos
+	local fullMagnitude = fullDelta.Magnitude
+	if not IsFiniteNumber(fullMagnitude) then
+		return false
+	end
+	if fullMagnitude <= 0.001 then
+		return true
 	end
 
 	table.clear(RayIgnore)
@@ -358,32 +457,83 @@ local function HasLineOfSight(originPos, targetPos, targetCharacter)
 	if Camera then
 		RayIgnore[#RayIgnore + 1] = Camera
 	end
-	RayParams.FilterDescendantsInstances = RayIgnore
-	for _ = 1, 3 do
-		local delta = targetPos - originPos
+
+	-- Match the local character's collision group so custom game collision
+	-- matrices do not make the ray silently ignore geometry the character hits.
+	local localRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if localRoot and localRoot:IsA("BasePart") then
+		pcall(function()
+			QueryRayParams.CollisionGroup = localRoot.CollisionGroup
+			SolidRayParams.CollisionGroup = localRoot.CollisionGroup
+		end)
+	end
+
+	-- Pass 1: test every queryable visual surface. Opaque non-collidable parts
+	-- must still block line of sight; only nearly invisible, non-collidable
+	-- decoration is passed through.
+	QueryRayParams.FilterDescendantsInstances = RayIgnore
+	local queryOrigin = originPos
+	local queryClear = false
+	for _ = 1, MAX_TRANSPARENT_HITS do
+		local delta = targetPos - queryOrigin
 		local mag = delta.Magnitude
-		if mag ~= mag or mag == math.huge then
+		if not IsFiniteNumber(mag) then
 			return false
 		end
 		if mag <= 0.001 then
-			return true
+			queryClear = true
+			break
 		end
-		local result = workspace:Raycast(originPos, delta, RayParams)
-		if not result then
-			return true
-		end
-		local hit = result.Instance
-		if hit:IsDescendantOf(targetCharacter) then
-			return true
-		end
-		if hit.Transparency < 0.9 and hit.CanCollide then
+
+		local okRay, result = pcall(function()
+			return workspace:Raycast(queryOrigin, delta, QueryRayParams)
+		end)
+		if not okRay then
 			return false
 		end
+		if not result then
+			queryClear = true
+			break
+		end
+
+		local hit = result.Instance
+		if IsTargetCharacterHit(hit, targetCharacter) then
+			queryClear = true
+			break
+		end
+
+		-- Terrain or an unreadable surface is conservatively treated as an obstruction.
+		local okSurface, transparency, canCollide = pcall(function()
+			return hit.Transparency, hit.CanCollide
+		end)
+		if not okSurface or not IsFiniteNumber(transparency) or typeof(canCollide) ~= "boolean" then
+			return false
+		end
+		if canCollide or transparency < 0.95 then
+			return false
+		end
+
 		RayIgnore[#RayIgnore + 1] = hit
-		RayParams.FilterDescendantsInstances = RayIgnore
-		originPos = result.Position
+		QueryRayParams.FilterDescendantsInstances = RayIgnore
+		queryOrigin = result.Position
 	end
-	return false
+	if not queryClear then
+		return false -- too many transparent decorations: fail closed, never assume visible
+	end
+
+	-- Pass 2: catch solid map geometry whose CanQuery flag is disabled.
+	-- A hit on the target itself is not an obstruction.
+	SolidRayParams.FilterDescendantsInstances = RayIgnore
+	local okSolid, solidResult = pcall(function()
+		return workspace:Raycast(originPos, fullDelta, SolidRayParams)
+	end)
+	if not okSolid then
+		return false
+	end
+	if solidResult and not IsTargetCharacterHit(solidResult.Instance, targetCharacter) then
+		return false
+	end
+	return true
 end
 
 --// Shared state
@@ -529,7 +679,7 @@ end
 local function BindCharacter(player, entry, character)
 	if entry.CharConns then
 		for _, conn in ipairs(entry.CharConns) do
-			conn:Disconnect()
+			SafeDisconnect(conn)
 		end
 	end
 	entry.CharConns = {}
@@ -797,7 +947,7 @@ local function CreatePlayerTracking(player)
 		end
 		if entry.CharConns then
 			for _, conn in ipairs(entry.CharConns) do
-				conn:Disconnect()
+				SafeDisconnect(conn)
 			end
 		end
 		return
@@ -886,12 +1036,10 @@ local function RemovePlayerTracking(player)
 
 	local entry = PlayerCache[player]
 	if entry then
-		if entry.CharAddedConn then
-			entry.CharAddedConn:Disconnect()
-		end
+		SafeDisconnect(entry.CharAddedConn)
 		if entry.CharConns then
 			for _, conn in ipairs(entry.CharConns) do
-				conn:Disconnect()
+				SafeDisconnect(conn)
 			end
 		end
 		PlayerCache[player] = nil
@@ -1025,7 +1173,10 @@ local function PickAutoPart(entry, cam, camPos, centerX, centerY, now)
 				if sp.Z > 0 then
 					local dx = sp.X - centerX
 					local dy = sp.Y - centerY
-					list[#list + 1] = { part = part, score = math.sqrt(dx * dx + dy * dy) * cand.weight }
+					local score = math.sqrt(dx * dx + dy * dy) * cand.weight
+					if IsFiniteNumber(score) then
+						list[#list + 1] = { part = part, score = score }
+					end
 				end
 			end
 		end
@@ -1122,7 +1273,7 @@ local function IsLocalAlive()
 		return false
 	end
 	local hum = char:FindFirstChildOfClass("Humanoid")
-	if not hum or hum.Health <= 0 then
+	if not hum or not IsFiniteNumber(hum.Health) or hum.Health <= 0 then
 		return false
 	end
 	if Camera then
@@ -1216,7 +1367,7 @@ local function EvaluateAimEntry(entry, cam, camCF, camPos, centerX, centerY, max
 
 	local vel = GetSmoothVelocity(entry, part, now)
 	local aimPos = PredictPosition(camPos, part.Position, vel, now)
-	if aimPos ~= aimPos then
+	if not IsFiniteVector3(aimPos) then
 		return nil
 	end
 
@@ -1300,9 +1451,9 @@ local function GetBestTarget(cam, camCF, camPos, centerX, centerY, now)
 	for _, entry in pairs(PlayerCache) do
 		local isSticky = (entry == StickyEntry)
 		local pos, yaw, pitch, pxSq, distSq = EvaluateAimEntry(entry, cam, camCF, camPos, centerX, centerY, isSticky and stickySq or fovSq, maxRangeSq, now)
-		if pos and pxSq == pxSq and distSq == distSq then
+		if pos and IsFiniteNumber(pxSq) and IsFiniteNumber(distSq) then
 			local score = ScoreTarget(entry, pxSq, distSq, fov)
-			if score == score then
+			if IsFiniteNumber(score) then
 				if isSticky then
 					score = score * STICKY_SCORE_FACTOR
 				end
@@ -2025,8 +2176,8 @@ end)
 local AddedConn = Players.PlayerAdded:Connect(CreatePlayerTracking)
 local RemovingConn = Players.PlayerRemoving:Connect(RemovePlayerTracking)
 OnUnload(function()
-	AddedConn:Disconnect()
-	RemovingConn:Disconnect()
+	SafeDisconnect(AddedConn)
+	SafeDisconnect(RemovingConn)
 end)
 
 local FM, FB, LEFT, RIGHT, WHITE, UI, AccentGradient, Themed, Refreshers, UIConns, Groups, Listening, menuOpen, minimized, order, CurrentTab, activeSliderUpdater, draggingWindow, dragStart, startPos, ActivePopupClose, ActivePopupRects, CloseAnyPopup, Tween, Make, Round, Stroke, Theme, ApplyTheme, GetPath, SetPath, KeyName, ScreenGui, Main, UpdateKeyHint, UpdateStatus, Notify, Watermark, SetMenu, SelectTab, CreatePage, AddTab
@@ -2067,8 +2218,9 @@ Refreshers = {}
 UIConns = {}
 OnUnload(function()
 	for _, c in ipairs(UIConns) do
-		c:Disconnect()
+		SafeDisconnect(c)
 	end
+	table.clear(UIConns)
 end)
 local Pages = {}
 Groups = {}
@@ -2106,27 +2258,51 @@ function Tween(obj, props, t, style, dir)
 	if not obj then
 		return nil
 	end
+	local function ApplyFinalProperties()
+		for key, value in pairs(props) do
+			pcall(function() obj[key] = value end)
+		end
+	end
+
 	local previous = ActiveTweens[obj]
 	if previous then
 		pcall(function() previous:Cancel() end)
 		ActiveTweens[obj] = nil
 	end
-	local ok, tw = pcall(function()
+
+	local okCreate, tw = pcall(function()
 		return TweenService:Create(obj, TweenInfo.new(t or 0.15, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props)
 	end)
-	if not ok or not tw then
-		for key, value in pairs(props) do
-			pcall(function() obj[key] = value end)
-		end
+	if not okCreate or not tw then
+		ApplyFinalProperties()
 		return nil
 	end
+
 	ActiveTweens[obj] = tw
-	tw.Completed:Connect(function()
-		if ActiveTweens[obj] == tw then
-			ActiveTweens[obj] = nil
-		end
+	local completedConnection
+	local okConnect = pcall(function()
+		completedConnection = tw.Completed:Connect(function()
+			if ActiveTweens[obj] == tw then
+				ActiveTweens[obj] = nil
+			end
+			SafeDisconnect(completedConnection)
+		end)
 	end)
-	tw:Play()
+	if not okConnect or not completedConnection then
+		ActiveTweens[obj] = nil
+		pcall(function() tw:Cancel() end)
+		ApplyFinalProperties()
+		return nil
+	end
+
+	local okPlay = pcall(function() tw:Play() end)
+	if not okPlay then
+		ActiveTweens[obj] = nil
+		SafeDisconnect(completedConnection)
+		pcall(function() tw:Cancel() end)
+		ApplyFinalProperties()
+		return nil
+	end
 	return tw
 end
 
@@ -2234,7 +2410,7 @@ local function UpdateResponsiveScale()
 	responsiveScale = math.clamp(math.min(viewport.X / (WIN_W + 20), viewport.Y / (WIN_H + 20)), 0.45, 1)
 	MainScale.Scale = responsiveScale * (menuOpen and 1 or 0.94)
 	if viewportConnection then
-		viewportConnection:Disconnect()
+		SafeDisconnect(viewportConnection)
 		viewportConnection = nil
 	end
 	if cam then
@@ -2245,7 +2421,7 @@ UpdateResponsiveScale()
 UIConns[#UIConns + 1] = workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(UpdateResponsiveScale)
 OnUnload(function()
 	if viewportConnection then
-		viewportConnection:Disconnect()
+		SafeDisconnect(viewportConnection)
 		viewportConnection = nil
 	end
 end)
@@ -3822,3 +3998,4 @@ if not bootOk then
 	warn("[Lunyx] boot failed: " .. tostring(bootErr))
 	pcall(Unload)
 end
+print("Script Loaded by Piping ✅")
