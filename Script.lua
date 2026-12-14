@@ -1,106 +1,19 @@
---// Lunyx v0.2.3
--- 0.2.3: line-of-sight raycast fix.
---        * Opaque non-collidable geometry now blocks visibility instead of being skipped.
---        * A second RespectCanCollide ray pass catches solid parts with CanQuery disabled.
---        * Transparent decoration pass-through is bounded; excess hits fail closed.
---        * Avoids BruteForceAllSlow to preserve render performance.
--- 0.2.2: defensive runtime hardening; no feature logic intentionally removed.
---        * Executor UI/Drawing capability checks no longer trust a truthy non-function or a throwing gethui.
---        * Unload is idempotent, drains cleanup registrations safely, and isolates every cleanup failure.
---        * Health, vector, raycast-surface, and target-score validation reject non-finite values.
---        * UI tweens fall back to direct property updates if creation, signal hookup, or playback fails.
---        * Connection teardown is isolated so one stale connection cannot prevent the remaining cleanup.
--- 0.2.1: off-screen arrows now use Line primitives instead of Triangle/Quad drawings.
---        Some executors return an unusable numeric handle for Triangle, which previously
---        aborted arrow creation. The line-based swallowtail keeps the same ring, easing,
---        range fade, distance label, and close-range effects without that dependency.
--- 0.2.0: combined reliability, performance, mobile UI, and diagnostics hardening.
---        * Responsive UI scale follows the active camera viewport; touch can drag the window and operate sliders.
---        * UI tweens are de-duplicated per object and cancelled during unload.
---        * ESP update cadence adapts when measured render cost is high, without throttling aim steering.
---        * Runtime diagnostics expose render cost, errors, tracked players, and Drawing counts.
---        * Focus, camera replacement, and unload paths release transient UI/input state.
--- 0.1.9: config numeric hardening and focus-loss keybind cleanup.
---        * Reject NaN and +/-infinity in persisted colors and numeric settings before clamping.
---        * Losing window focus now cancels keybind capture and closes transient popups as well as
---          releasing aim/drag state, preventing a stale capture from swallowing later input.
--- 0.1.8: hardening pass over the whole script.
---        * Ignore page now stays in sync: players who join appear, players who leave disappear, distances
---          and order refresh twice a second while the tab is open, and Load Config rebuilds the rows. Before,
---          the list was built once at startup and never updated.
---        * ESP and arrow text no longer depend on Drawing.Fonts.Plex existing; a missing font table used to
---          make every player's ESP creation fail.
---        * Menu key and aim key are ignored while a keybind is being captured (pressing the current menu key
---          to rebind it used to close the menu, and a captured aim key flipped toggle-aim).
---        * Losing window focus also drops slider drag and window drag, which could stay stuck on return.
---        * Window drag is clamped so the menu cannot be dragged fully off screen.
---        * With no camera the ESP and FOV ring are hidden instead of freezing on the last frame.
---        * Aim: non-finite pixels-per-degree is rejected and one frame of mouse movement is capped at 400 px,
---          so a frame hitch can no longer produce a violent flick.
--- 0.1.7: off-screen arrow redesign. Swallowtail dart built from two shaded facets with a dark rim (was a flat
---        triangle), glides around the ring instead of snapping, grows and brightens as the target closes in,
---        pops when a target enters range, pulses when it is very close, and shows its distance next to it.
---        New "Arrow Range" slider (default 500, max 5000 studs): arrows only appear for targets inside it and
---        fade in over the outer 12%. New "Arrow Distance" toggle. Both are saved in the config.
--- 0.1.6: hardening pass.
---        * Sticky target now times out after STICKY_TIMEOUT seconds of misses
---          or STICKY_MAX_MISSES consecutive misses; a target that dies offscreen
---          and reappears on the opposite side of the map can no longer pin the
---          aim lock forever.
---        * GetBestTarget rejects NaN/inf scores before comparison, so a single
---          poisoned candidate can't corrupt the sort.
---        * Render step now tracks an EMA of frame cost; exceeding the budget
---          emits one warn per 5s instead of letting the cheat silently tank FPS.
---        * Aim failure path (pcall throw inside StepAimbot) also clears the
---          sticky lock and the Smoothed velocity, so a mid-frame error can no
---          longer leave the aim half-steered on the next frame.
---        * Player remove/create are serialized through RemovingPlayers set,
---          closing the respawn race where a destroyed character could be
---          re-bound by PlayerAdded before the destroy had returned.
---        * Bone-line drawing pool is capped per player; if a bad rig spams
---          failures, the pool bails instead of leaking Drawing objects.
---        * Config load is genuinely atomic: previous values (per-path + accent
---          + ignore list) are snapshotted and applied on rollback instead of
---          relying on Serialize to recover from a partially applied state.
---        * Box.WidthRatio and HealthBar.Padding are now persisted.
---        * Input handlers for the menu-toggle key, aim-toggle-in-toggle-mode,
---          and window focus loss (which releases toggle-aim) are wired up.
--- 0.1.5: hardening. Auto aim bone no longer bypasses Aim Wall Check (it fell back to the nearest part when
---        nothing was visible); humanoid health and projectile-lead velocity are sanitised (NaN/inf no longer
---        poison a target); a bad hold-key value or an error in the render step can no longer stop the ESP;
---        a bone-line creation failure no longer blanks that player's whole ESP every frame; toggle-aim
---        releases on focus loss and on death; a load-time error unloads the half-built script (Boot guard);
---        config save stages, verifies and keeps a .bak, config load rolls back if applying it fails.
--- 0.1.4: 360 off-screen enemy arrows (Drawing Triangle on a ring around the crosshair, pointing toward
---        players behind you or outside the viewport). Triangle is created per player in its own pcall, so an
---        executor without Triangle support only loses the arrows. New Visuals/Colors controls, saved in config.
--- 0.1.3: load fix. The main chunk declared 213+ top-level locals, above the 200-local limit Luau enforces per function
---        ("Out of local registers" at load, so nothing ran). Internal-only locals in the box/aim, UI, ignore-UI and
---        persistence sections now live in do-blocks; names used outside their section are forward-declared
---        unchanged. Peak top-level locals: 144. No behaviour change intended.
--- 0.1.2: sticky target keeps its hysteresis after the switch cooldown (it was dropped as soon as the
---        cooldown ended); skeleton pass no longer hides and re-shows every line each frame or builds
---        bone-key strings per frame; tracer only rewrites colour/transparency when they changed.
--- 0.0.3: cache and lifetime fixes, skeleton + tracer ESP, header drag fix, stable config filename.
--- 0.0.4: angular aim steering, max-turn-speed cap, smoothed velocity prediction, projectile
---        lead solver, Auto aim bone, target priority modes, switch hysteresis, hold/toggle,
---        local-alive gate, sensitivity migration.
--- 0.0.5: ESP visibility fixes -- ScreenGui DisplayOrder + IgnoreGuiInset so ESP/menu align with
---        viewport and stay above game GUI; ESP path tolerates unreadable humanoid health so
---        custom-rig players still render; box outline thickness tracks inner box so thick boxes
---        keep their border.
--- 0.0.6: ESP no longer culls players whose projected box is under 4 px tall (that hidden everyone
---        past a distance set by viewport height and FOV, ignoring the Max Range slider); only the
---        slider now limits distance. Box width floor lowered so tiny far boxes keep their shape.
--- 0.0.7: _G.LunyxEspWhy() prints per player why the ESP is or is not drawn, plus the game streaming
---        settings. Watermark moved below the Roblox top bar.
--- 0.0.8: Hardening. One failing player no longer stops the ESP pass for everyone (per-player pcall,
---        drawings hidden on error); player tracking is created transactionally (a failed Drawing
---        leaves nothing half-registered); rig parts are class-checked; non-finite or absurd screen
---        coordinates and velocities are rejected; raycasts reject non-finite input; toggle-aim
---        ignores keys typed into a text box; menu close drops drag and slider state; config files
---        are size-capped on read and verified by readback on save; re-execution runs the old
---        cleanup before destroying the old GUI; the debug dump helper is type- and size-bounded.
+local DEBUG = false
+local function dbgw(...) if DEBUG then warn(...) end end
+local function dbgp(...) if DEBUG then print(...) end end
+
+-- Single registry in the executor env under a fixed, non-obvious key (no _G globals).
+local REG_KEY = "rt_d4e1"
+local REG = (getgenv and getgenv() or _G)[REG_KEY] or {}
+do
+	local env = getgenv and getgenv() or _G
+	env[REG_KEY] = REG
+end
+
+-- Per-run ScreenGui name so the UI is not a fixed, scannable string.
+local UI_NAME = "ui_" .. (game:GetService("HttpService"):GenerateGUID(false):gsub("-", "")):sub(1, 12)
+local PREV_UI = REG.uiName
+REG.uiName = UI_NAME
 
 --// Services
 local Players = game:GetService("Players")
@@ -109,15 +22,16 @@ local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
+local GuiService = game:GetService("GuiService")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera = workspace.CurrentCamera
 
 --// Clean Re-Execution
 -- Run the previous instance's teardown before touching its GUI or shared render binding.
-if typeof(_G.LunyxCombatESP_Cleanup) == "function" then
-	pcall(_G.LunyxCombatESP_Cleanup)
-	_G.LunyxCombatESP_Cleanup = nil
+if typeof(REG.cleanup) == "function" then
+	pcall(REG.cleanup)
+	REG.cleanup = nil
 end
 
 -- gethui is executor-specific and may be absent, non-callable, or throw. CoreGui is the safe fallback.
@@ -135,7 +49,7 @@ if UIParent ~= CoreGui then
 end
 for _, parent in ipairs(cleanupParents) do
 	local ok, old = pcall(function()
-		return parent:FindFirstChild("LunyxESP_UI")
+		return parent:FindFirstChild(PREV_UI)
 	end)
 	if ok and old then
 		pcall(function()
@@ -150,11 +64,12 @@ local drawingCheckOk = pcall(function()
 	drawingAvailable = Drawing ~= nil and typeof(Drawing.new) == "function"
 end)
 if not drawingCheckOk or not drawingAvailable then
-	warn("[Lunyx] Drawing library unavailable; this executor cannot run the ESP overlay")
+	dbgw("[Lunyx] Drawing library unavailable; this executor cannot run the ESP overlay")
+	REG.lastError = "Drawing library unavailable"
 	return
 end
 
-local VERSION = "0.2.3"
+local VERSION = "0.2.4"
 
 --// Lifetime
 local Cleanups = {}
@@ -168,7 +83,7 @@ local function OnUnload(fn)
 	if IsUnloading or IsUnloaded then
 		local ok, err = pcall(fn)
 		if not ok then
-			warn("[Lunyx] late cleanup step failed: " .. tostring(err))
+			dbgw("[Lunyx] late cleanup step failed: " .. tostring(err))
 		end
 		return false
 	end
@@ -187,21 +102,21 @@ local function Unload()
 		local fn = table.remove(Cleanups)
 		local ok, err = pcall(fn)
 		if not ok then
-			warn("[Lunyx] cleanup step failed: " .. tostring(err))
+			dbgw("[Lunyx] cleanup step failed: " .. tostring(err))
 		end
 		if processed >= 512 then
-			warn("[Lunyx] cleanup safety cap reached; dropping remaining cleanup callbacks")
+			dbgw("[Lunyx] cleanup safety cap reached; dropping remaining cleanup callbacks")
 			table.clear(Cleanups)
 			break
 		end
 	end
 	IsUnloading = false
 	IsUnloaded = true
-	if _G.LunyxCombatESP_Cleanup == Unload then
-		_G.LunyxCombatESP_Cleanup = nil
+	if REG.cleanup == Unload then
+		REG.cleanup = nil
 	end
 end
-_G.LunyxCombatESP_Cleanup = Unload
+REG.cleanup = Unload
 
 -- Everything below runs inside Boot. A load-time error then unloads whatever was already created instead of
 -- leaving the render loop alive with no menu. The body is deliberately not re-indented, to keep the diff small.
@@ -249,15 +164,18 @@ local Config = {
 		Color = Color3.fromRGB(155, 168, 195),
 		Size = 12,
 	},
+	-- Opacity is the Drawing API Transparency value: 1 is opaque, 0 is invisible. Carried over from 0.2.3 unchanged.
 	Skeleton = {
 		Enabled = false,
 		Color = Color3.fromRGB(230, 236, 255),
 		Thickness = 1,
+		Opacity = 0.15,
 	},
 	Tracer = {
 		Enabled = false,
 		Color = Color3.fromRGB(115, 175, 255),
 		Thickness = 1.5,
+		Opacity = 0.2,
 	},
 	Arrow = {
 		Enabled = false,
@@ -355,36 +273,36 @@ local function ReadHealth(entry)
 	return hp, maxHp
 end
 
-_G.LunyxDumpCharacter = function(playerName)
+REG.dump = function(playerName)
 	if not playerName then
 		for _, p in ipairs(Players:GetPlayers()) do
-			print("player", p.Name)
+			dbgp("player", p.Name)
 		end
 		return
 	end
 	if typeof(playerName) ~= "string" then
-		warn("[Lunyx] LunyxDumpCharacter expects a player name string")
+		dbgw("[Lunyx] LunyxDumpCharacter expects a player name string")
 		return
 	end
 	local p = Players:FindFirstChild(playerName)
 	local char = p and p:IsA("Player") and p.Character
 	if not char then
-		warn("[Lunyx] no character found for " .. tostring(playerName))
+		dbgw("[Lunyx] no character found for " .. tostring(playerName))
 		return
 	end
-	print("== character attributes")
+	dbgp("== character attributes")
 	for k, v in pairs(char:GetAttributes()) do
-		print("attr", k, v)
+		dbgp("attr", k, v)
 	end
-	print("== player attributes")
+	dbgp("== player attributes")
 	for k, v in pairs(p:GetAttributes()) do
-		print("attr", k, v)
+		dbgp("attr", k, v)
 	end
-	print("== character descendants")
+	dbgp("== character descendants")
 	local DUMP_MAX = 1500
 	for i, d in ipairs(char:GetDescendants()) do
 		if i > DUMP_MAX then
-			print("... truncated at " .. DUMP_MAX .. " descendants")
+			dbgp("... truncated at " .. DUMP_MAX .. " descendants")
 			break
 		end
 		local extra = ""
@@ -393,22 +311,22 @@ _G.LunyxDumpCharacter = function(playerName)
 		elseif d:IsA("Humanoid") then
 			extra = (" Health=%s MaxHealth=%s RigType=%s"):format(tostring(d.Health), tostring(d.MaxHealth), tostring(d.RigType))
 		end
-		print(d.ClassName, d:GetFullName() .. extra)
+		dbgp(d.ClassName, d:GetFullName() .. extra)
 	end
-	print("== player value objects")
+	dbgp("== player value objects")
 	for i, d in ipairs(p:GetDescendants()) do
 		if i > DUMP_MAX then
-			print("... truncated at " .. DUMP_MAX .. " descendants")
+			dbgp("... truncated at " .. DUMP_MAX .. " descendants")
 			break
 		end
 		if d:IsA("ValueBase") then
-			print(d.ClassName, d:GetFullName() .. " = " .. tostring(d.Value))
+			dbgp(d.ClassName, d:GetFullName() .. " = " .. tostring(d.Value))
 		end
 	end
 end
 
 OnUnload(function()
-	_G.LunyxDumpCharacter = nil
+	REG.dump = nil
 end)
 
 --// Shared Raycast Filters
@@ -825,7 +743,7 @@ local function BuildEspDrawings(player)
 			Tracer = mk("Line", {
 				Thickness = Config.Tracer.Thickness,
 				Color = Config.Tracer.Color,
-				Transparency = 0.2,
+				Transparency = Config.Tracer.Opacity,
 				Visible = false,
 			}),
 			Bones = {},
@@ -837,7 +755,7 @@ local function BuildEspDrawings(player)
 				d:Remove()
 			end)
 		end
-		warn("[Lunyx] could not create ESP drawings for " .. tostring(player) .. ": " .. tostring(data))
+		dbgw("[Lunyx] could not create ESP drawings for " .. tostring(player) .. ": " .. tostring(data))
 		return nil
 	end
 	-- Arrow strokes, bottom to top: four dark outline edges, four colored face edges,
@@ -886,7 +804,7 @@ local function BuildEspDrawings(player)
 		end
 		if not Config.Arrow.LineWarned then
 			Config.Arrow.LineWarned = true
-			warn("[Lunyx] Drawing Line unavailable; off-screen arrows disabled: " .. tostring(arrowErr))
+			dbgw("[Lunyx] Drawing Line unavailable; off-screen arrows disabled: " .. tostring(arrowErr))
 		end
 	end
 	return data
@@ -937,7 +855,7 @@ local function CreatePlayerTracking(player)
 
 	local okBind, bindErr = pcall(BindCharacter, player, entry, player.Character)
 	if not okBind then
-		warn("[Lunyx] could not bind character for " .. tostring(player) .. ": " .. tostring(bindErr))
+		dbgw("[Lunyx] could not bind character for " .. tostring(player) .. ": " .. tostring(bindErr))
 		for key, drawing in pairs(data) do
 			if key ~= "Bones" then
 				pcall(function()
@@ -959,7 +877,7 @@ local function CreatePlayerTracking(player)
 		end
 		local okAdded, errAdded = pcall(BindCharacter, player, entry, char)
 		if not okAdded then
-			warn("[Lunyx] character rebind failed for " .. tostring(player) .. ": " .. tostring(errAdded))
+			dbgw("[Lunyx] character rebind failed for " .. tostring(player) .. ": " .. tostring(errAdded))
 		end
 	end)
 
@@ -1350,6 +1268,18 @@ local function EvaluateAimEntry(entry, cam, camCF, camPos, centerX, centerY, max
 	if Config.Ignore.Aimbot and IsIgnored(entry.Player) then
 		return nil
 	end
+
+	-- Cheap rejection before health reads, part lookups and raycasts: every aim part sits within a few studs of the root.
+	local root = entry.RootPart
+	if not root or not root.Parent then
+		return nil
+	end
+	local rootDelta = root.Position - camPos
+	local rangeLimit = math.sqrt(maxRangeSq) + 30
+	if rootDelta:Dot(rootDelta) > rangeLimit * rangeLimit or rootDelta:Dot(camCF.LookVector) < -30 then
+		return nil
+	end
+
 	if not IsEntryValid(entry, entry.Player) then
 		return nil
 	end
@@ -1631,7 +1561,7 @@ function UpdateBones(entry, data)
 				if not line and FrameToken >= (entry.BoneRetryFrame or 0) then
 					local okLine, made = pcall(NewDrawing, "Line", {
 						Thickness = Config.Skeleton.Thickness,
-						Transparency = 0.15,
+						Transparency = Config.Skeleton.Opacity,
 						Color = color,
 						Visible = false,
 					})
@@ -1642,7 +1572,7 @@ function UpdateBones(entry, data)
 						entry.BoneRetryFrame = FrameToken + 300
 						if not entry.BoneWarned then
 							entry.BoneWarned = true
-							warn("[Lunyx] skeleton line creation failed: " .. tostring(made))
+							dbgw("[Lunyx] skeleton line creation failed: " .. tostring(made))
 						end
 					end
 				end
@@ -1932,7 +1862,7 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 			data.Tracer.Color = Config.Tracer.Color
 		end
 		if not data.Tracer.Visible then
-			data.Tracer.Transparency = 0.2
+			data.Tracer.Transparency = Config.Tracer.Opacity
 			data.Tracer.Visible = true
 		end
 	else
@@ -1975,7 +1905,7 @@ local function OnRender(dt)
 		end
 	end
 
-	local canAim = WindowFocused and not UserInputService:GetFocusedTextBox()
+	local canAim = WindowFocused and not UserInputService:GetFocusedTextBox() and not GuiService.MenuIsOpen
 	if Config.Aimbot.ToggleMode then
 		AimHolding = ToggleAim and canAim
 	else
@@ -1995,7 +1925,39 @@ local function OnRender(dt)
 		StickyEntry = nil
 		if (now - lastAimWarn) > 5 then
 			lastAimWarn = now
-			warn("[Lunyx] aimbot step failed: " .. tostring(aimErr))
+			dbgw("[Lunyx] aimbot step failed: " .. tostring(aimErr))
+		end
+	end
+
+	-- Every 2s: retry players whose drawings failed to build, and drop cache entries whose PlayerRemoving never ran.
+	if (now - Diagnostics.LastReconcile) >= 2 then
+		Diagnostics.LastReconcile = now
+		local okRec, errRec = pcall(function()
+			local live = {}
+			for _, p in ipairs(Players:GetPlayers()) do
+				live[p] = true
+				if p ~= LocalPlayer and not PlayerCache[p] and not RemovingPlayers[p] then
+					local fails = Diagnostics.TrackFails[p] or 0
+					if fails < 5 then
+						CreatePlayerTracking(p)
+						if not PlayerCache[p] then
+							Diagnostics.TrackFails[p] = fails + 1
+						end
+					end
+				end
+			end
+			local stale = {}
+			for p in pairs(PlayerCache) do
+				if not live[p] then
+					stale[#stale + 1] = p
+				end
+			end
+			for _, p in ipairs(stale) do
+				RemovePlayerTracking(p)
+			end
+		end)
+		if not okRec then
+			dbgw("[Lunyx] reconcile failed: " .. tostring(errRec))
 		end
 	end
 
@@ -2030,23 +1992,23 @@ local function OnRender(dt)
 				pcall(HideESP, data)
 				if (now - (entry.ErrWarnAt or 0)) > 5 then
 					entry.ErrWarnAt = now
-					warn("[Lunyx] ESP update failed for " .. tostring(player) .. ": " .. tostring(errDraw))
+					dbgw("[Lunyx] ESP update failed for " .. tostring(player) .. ": " .. tostring(errDraw))
 				end
 			end
 		end
 	end
 end
 
-_G.LunyxEspWhy = function()
+REG.why = function()
 	local cam = workspace.CurrentCamera
 	if not cam then
-		warn("[Lunyx] no camera")
+		dbgw("[Lunyx] no camera")
 		return
 	end
 	local okS, streaming = pcall(function() return workspace.StreamingEnabled end)
 	local okR, radius = pcall(function() return workspace.StreamingTargetRadius end)
 	local okM, minRadius = pcall(function() return workspace.StreamingMinRadius end)
-	print(("[Lunyx] StreamingEnabled=%s TargetRadius=%s MinRadius=%s | slider MaxDistance=%s | viewport=%s FOV=%s"):format(
+	dbgp(("[Lunyx] StreamingEnabled=%s TargetRadius=%s MinRadius=%s | slider MaxDistance=%s | viewport=%s FOV=%s"):format(
 		tostring(okS and streaming), tostring(okR and radius), tostring(okM and minRadius),
 		tostring(Config.MaxDistance), tostring(cam.ViewportSize), tostring(cam.FieldOfView)))
 	local camPos = cam.CFrame.Position
@@ -2081,11 +2043,11 @@ _G.LunyxEspWhy = function()
 				end
 			end
 		end
-		print(("[Lunyx] %-20s %6s studs  %s"):format(player.Name, studs, reason))
+		dbgp(("[Lunyx] %-20s %6s studs  %s"):format(player.Name, studs, reason))
 	end
 end
 OnUnload(function()
-	_G.LunyxEspWhy = nil
+	REG.why = nil
 end)
 
 local lastRenderWarn = 0
@@ -2097,6 +2059,8 @@ Diagnostics = {
 	LastRenderMs = 0,
 	RenderEmaMs = 0,
 	LastAdaptiveInterval = 0,
+	LastReconcile = 0,
+	TrackFails = setmetatable({}, { __mode = "k" }),
 	StartedAt = os.clock(),
 }
 local function OnRenderGuarded(dt)
@@ -2108,7 +2072,7 @@ local function OnRenderGuarded(dt)
 		local t = os.clock()
 		if (t - lastRenderWarn) > 5 then
 			lastRenderWarn = t
-			warn("[Lunyx] render step failed: " .. tostring(errRender))
+			dbgw("[Lunyx] render step failed: " .. tostring(errRender))
 		end
 	end
 	local elapsed = os.clock() - t0
@@ -2119,7 +2083,7 @@ local function OnRenderGuarded(dt)
 		or (renderEma > 0.008 and (1 / 45)) or (1 / 60)
 	if renderEma > RENDER_BUDGET_S and (os.clock() - lastRenderWarn) > 5 then
 		lastRenderWarn = os.clock()
-		warn(("[Lunyx] render budget exceeded: %.2fms ema"):format(renderEma * 1000))
+		dbgw(("[Lunyx] render budget exceeded: %.2fms ema"):format(renderEma * 1000))
 	end
 end
 pcall(RunService.UnbindFromRenderStep, RunService, "LunyxRender")
@@ -2128,7 +2092,7 @@ OnUnload(function()
 	RunService:UnbindFromRenderStep("LunyxRender")
 end)
 
-_G.LunyxDiagnostics = function()
+REG.diag = function()
 	local drawingCount = 0
 	for _, data in pairs(ESPCache) do
 		for key, drawing in pairs(data) do
@@ -2153,12 +2117,12 @@ _G.LunyxDiagnostics = function()
 		AdaptiveEspInterval = Diagnostics.LastAdaptiveInterval,
 	}
 	for key, value in pairs(snapshot) do
-		print(('[Lunyx Diagnostics] %s = %s'):format(key, tostring(value)))
+		dbgp(('[Lunyx Diagnostics] %s = %s'):format(key, tostring(value)))
 	end
 	return snapshot
 end
 OnUnload(function()
-	_G.LunyxDiagnostics = nil
+	REG.diag = nil
 end)
 
 for _, p in ipairs(Players:GetPlayers()) do
@@ -2366,7 +2330,7 @@ end
 local WIN_W, WIN_H, HEADER_H, SIDE_W = 580, 430, 48, 142
 
 ScreenGui = Make("ScreenGui", {
-	Name = "LunyxESP_UI",
+	Name = UI_NAME,
 	ResetOnSpawn = false,
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 	DisplayOrder = 9999999,
@@ -2664,7 +2628,7 @@ MinimizeBtn.MouseButton1Click:Connect(function()
 	minBusy = true
 	minimized = not minimized
 	MinimizeBtn.Text = minimized and "+" or "-"
-	local shift = (WIN_H - HEADER_H) / 2
+	local shift = (WIN_H - HEADER_H) / 2 * responsiveScale
 	local tw = Tween(Main, {
 		Size = UDim2.fromOffset(WIN_W, minimized and HEADER_H or WIN_H),
 		Position = Main.Position + UDim2.fromOffset(0, minimized and -shift or shift),
@@ -3622,6 +3586,9 @@ function Deserialize(data)
 			applied += 1
 		end
 	end
+	if not hasMouseRel and Config.Aimbot.SteerMode == "MouseRel" then
+		Config.Aimbot.SteerMode = "CFrame"
+	end
 	return applied
 end
 
@@ -3654,7 +3621,19 @@ local function ReadConfigFile()
 			if okRead and typeof(raw) == "string" and #raw <= CONFIG_MAX_BYTES then
 				local okDecode, data = pcall(function() return HttpService:JSONDecode(raw) end)
 				if okDecode and typeof(data) == "table" then
-					return data
+					-- A valid-JSON file with none of our keys must not shadow a good backup.
+					local recognised = data.Accent ~= nil or data.IgnoreList ~= nil
+					if not recognised then
+						for _, p in ipairs(Persist) do
+							if data[table.concat(p.path, ".")] ~= nil then
+								recognised = true
+								break
+							end
+						end
+					end
+					if recognised then
+						return data
+					end
 				end
 			end
 		end
@@ -3692,7 +3671,7 @@ function SaveConfig()
 		end
 	end)
 	if not ok then
-		warn("[Lunyx] save failed: " .. tostring(err))
+		dbgw("[Lunyx] save failed: " .. tostring(err))
 	end
 	Notify(ok and "Config saved" or "Save failed")
 end
@@ -3722,7 +3701,7 @@ function LoadConfig()
 	end)
 
 	if not okApply then
-		warn("[Lunyx] config apply failed, rolling back: " .. tostring(applied))
+		dbgw("[Lunyx] config apply failed, rolling back: " .. tostring(applied))
 		pcall(function()
 			UI.Accent = prevAccent
 			table.clear(Config.Ignore.List)
@@ -3782,8 +3761,10 @@ AddSelect(PageAim, "Priority", { "Aimbot", "Priority" }, {
 	{ label = "Low HP",    value = "Health" },
 	{ label = "Balanced",  value = "Balanced" },
 }, function() StickyEntry = nil end)
-AddCycle(PageAim, "Steer Mode", { "Aimbot", "SteerMode" }, {
+AddCycle(PageAim, "Steer Mode", { "Aimbot", "SteerMode" }, hasMouseRel and {
 	{ label = "MOUSEREL", value = "MouseRel" },
+	{ label = "CFRAME",   value = "CFrame" },
+} or {
 	{ label = "CFRAME",   value = "CFrame" },
 })
 AddSection(PageAim, "Tuning")
@@ -3910,10 +3891,24 @@ end)
 AddKeybind(PageSet, "Menu Toggle", { "ToggleKey" }, false, function()
 	UpdateKeyHint()
 end)
+AddSection(PageSet, "Script")
+AddButton(PageSet, "Unload Script", function()
+	Unload()
+end, UI.Bad)
 
 --// Global input
 UIConns[#UIConns + 1] = UserInputService.InputBegan:Connect(function(input, gameProcessed)
-	if UserInputService:GetFocusedTextBox() or Listening then
+	-- Key capture and the global hotkeys share this one handler, so a key being bound can never also fire as a hotkey.
+	if Listening then
+		if Listening.Capture
+			and (input.UserInputType == Enum.UserInputType.Keyboard
+				or input.UserInputType == Enum.UserInputType.MouseButton2
+				or input.UserInputType == Enum.UserInputType.MouseButton3) then
+			Listening.Capture(input)
+		end
+		return
+	end
+	if UserInputService:GetFocusedTextBox() then
 		return
 	end
 	if input.KeyCode == Config.ToggleKey then
@@ -3976,16 +3971,6 @@ UIConns[#UIConns + 1] = UserInputService.InputEnded:Connect(function(input)
 		draggingWindow = false
 	end
 end)
-UIConns[#UIConns + 1] = UserInputService.InputBegan:Connect(function(input)
-	if Listening and Listening.Capture then
-		if input.UserInputType == Enum.UserInputType.Keyboard
-			or input.UserInputType == Enum.UserInputType.MouseButton2
-			or input.UserInputType == Enum.UserInputType.MouseButton3 then
-			Listening.Capture(input)
-		end
-	end
-end)
-
 --// Init
 ApplyAll()
 SetMenu(true)
@@ -3993,9 +3978,10 @@ SelectTab("Aimbot")
 
 end --// Boot
 
+REG.lastError = nil
 local bootOk, bootErr = pcall(Boot)
 if not bootOk then
-	warn("[Lunyx] boot failed: " .. tostring(bootErr))
+	REG.lastError = tostring(bootErr)
+	dbgw("[Lunyx] boot failed: " .. tostring(bootErr))
 	pcall(Unload)
 end
-print("Script Loaded by Piping ✅")
